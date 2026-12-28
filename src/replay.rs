@@ -74,8 +74,10 @@
 //! harness.prove(&log, 2).unwrap(); // record + re-replay in one call
 //! ```
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::ops::Range;
 
 /// The checkpoint sequence number for the state before any event was applied.
 pub const INITIAL_SEQ: i64 = -1;
@@ -235,7 +237,28 @@ impl std::error::Error for ReplayProofError {}
 /// speaks about — `Map` and `Set` compare their member order, which the
 /// canonical encoding deliberately erases. Compare [`canonical_digest`] results,
 /// not values.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// # Depth
+///
+/// A value may nest as deep as memory allows. Dropping, cloning, comparing,
+/// formatting and encoding one all keep their pending work on the heap, so none
+/// of them can overflow the call stack.
+///
+/// The iterative drop is a [`Drop`] implementation, and Rust does not let a
+/// pattern move a field out of a type that has one. Build, match and borrow the
+/// variants as usual; to take a payload out, match by `&mut` and use
+/// [`std::mem::take`]:
+///
+/// ```
+/// use lazily::ReplayValue;
+///
+/// let mut value = ReplayValue::seq([1, 2]);
+/// let items = match &mut value {
+///     ReplayValue::Seq(items) => std::mem::take(items),
+///     _ => Vec::new(),
+/// };
+/// assert_eq!(items.len(), 2);
+/// ```
 pub enum ReplayValue {
     /// The absent value.
     Null,
@@ -344,6 +367,300 @@ impl ReplayValue {
         } else {
             text
         }
+    }
+}
+
+// -- walking a value without recursion ----------------------------------------
+//
+// A derived `Clone`, `PartialEq` or `Debug`, and the drop glue the compiler
+// writes, all recurse once per level. A value comes from the host, so its depth
+// is not ours to bound; each of these keeps its own stack instead.
+
+impl ReplayValue {
+    /// How many values sit directly below this one.
+    fn child_count(&self) -> usize {
+        match self {
+            Self::Seq(items) | Self::Set(items) => items.len(),
+            Self::Map(entries) => entries.len() * 2,
+            Self::Record { fields, .. } => fields.len(),
+            _ => 0,
+        }
+    }
+
+    /// The child at `slot`. A map alternates key and value.
+    fn child(&self, slot: usize) -> Option<&Self> {
+        match self {
+            Self::Seq(items) | Self::Set(items) => items.get(slot),
+            Self::Map(entries) => {
+                let (key, item) = entries.get(slot / 2)?;
+                Some(if slot.is_multiple_of(2) { key } else { item })
+            }
+            Self::Record { fields, .. } => fields.get(slot).map(|(_, item)| item),
+            _ => None,
+        }
+    }
+
+    /// Move every child that has children of its own onto `pending`.
+    fn detach_nested(&mut self, pending: &mut Vec<Self>) {
+        let mut detach = |child: &mut Self| {
+            if child.child_count() > 0 {
+                pending.push(std::mem::replace(child, Self::Null));
+            }
+        };
+        match self {
+            Self::Seq(items) | Self::Set(items) => items.iter_mut().for_each(detach),
+            Self::Map(entries) => {
+                for (key, item) in entries {
+                    detach(key);
+                    detach(item);
+                }
+            }
+            Self::Record { fields, .. } => {
+                for (_, item) in fields {
+                    detach(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// This value over already-cloned `children`, in slot order.
+    fn clone_over(&self, children: Vec<Self>) -> Self {
+        match self {
+            Self::Null => Self::Null,
+            Self::Bool(value) => Self::Bool(*value),
+            Self::Int(value) => Self::Int(*value),
+            Self::Float(value) => Self::Float(*value),
+            Self::Str(value) => Self::Str(value.clone()),
+            Self::Bytes(value) => Self::Bytes(value.clone()),
+            Self::Seq(_) => Self::Seq(children),
+            Self::Set(_) => Self::Set(children),
+            Self::Map(entries) => {
+                let mut cloned = Vec::with_capacity(entries.len());
+                let mut children = children.into_iter();
+                while let (Some(key), Some(item)) = (children.next(), children.next()) {
+                    cloned.push((key, item));
+                }
+                Self::Map(cloned)
+            }
+            Self::Record { name, fields } => Self::Record {
+                name: name.clone(),
+                fields: fields
+                    .iter()
+                    .map(|(field, _)| field.clone())
+                    .zip(children)
+                    .collect(),
+            },
+            Self::Opaque(name) => Self::Opaque(name.clone()),
+        }
+    }
+}
+
+impl Drop for ReplayValue {
+    fn drop(&mut self) {
+        // A detached value is dropped only after its own nested children have
+        // left it, so the glue that follows never goes more than one level down.
+        let mut pending = Vec::new();
+        self.detach_nested(&mut pending);
+        while let Some(mut value) = pending.pop() {
+            value.detach_nested(&mut pending);
+        }
+    }
+}
+
+impl Clone for ReplayValue {
+    fn clone(&self) -> Self {
+        let open = |value: &Self| Vec::with_capacity(value.child_count());
+        let mut parents: Vec<(&Self, Vec<Self>)> = Vec::new();
+        let (mut value, mut children) = (self, open(self));
+        loop {
+            if let Some(child) = value.child(children.len()) {
+                if child.child_count() == 0 {
+                    children.push(child.clone_over(Vec::new()));
+                } else {
+                    parents.push((value, children));
+                    (value, children) = (child, open(child));
+                }
+                continue;
+            }
+            let cloned = value.clone_over(children);
+            let Some(parent) = parents.pop() else {
+                return cloned;
+            };
+            (value, children) = parent;
+            children.push(cloned);
+        }
+    }
+}
+
+impl PartialEq for ReplayValue {
+    fn eq(&self, other: &Self) -> bool {
+        let mut pending = vec![(self, other)];
+        while let Some((left, right)) = pending.pop() {
+            let same = match (left, right) {
+                (Self::Null, Self::Null) => true,
+                (Self::Bool(a), Self::Bool(b)) => a == b,
+                (Self::Int(a), Self::Int(b)) => a == b,
+                (Self::Float(a), Self::Float(b)) => a == b,
+                (Self::Str(a), Self::Str(b)) | (Self::Opaque(a), Self::Opaque(b)) => a == b,
+                (Self::Bytes(a), Self::Bytes(b)) => a == b,
+                (Self::Seq(a), Self::Seq(b)) | (Self::Set(a), Self::Set(b)) => {
+                    pending.extend(a.iter().zip(b));
+                    a.len() == b.len()
+                }
+                (Self::Map(a), Self::Map(b)) => {
+                    for ((a_key, a_item), (b_key, b_item)) in a.iter().zip(b) {
+                        pending.extend([(a_key, b_key), (a_item, b_item)]);
+                    }
+                    a.len() == b.len()
+                }
+                (
+                    Self::Record {
+                        name: a_name,
+                        fields: a,
+                    },
+                    Self::Record {
+                        name: b_name,
+                        fields: b,
+                    },
+                ) => {
+                    pending.extend(a.iter().zip(b).map(|((_, a), (_, b))| (a, b)));
+                    a_name == b_name
+                        && a.len() == b.len()
+                        && a.iter().zip(b).all(|((a, _), (b, _))| a == b)
+                }
+                _ => false,
+            };
+            if !same {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// One piece of a value's `Debug` rendering.
+enum DebugStep<'a> {
+    /// The opening text of a group.
+    Open(&'static str),
+    /// The separator in front of a group's next member.
+    Member,
+    /// Fixed text.
+    Text(&'static str),
+    /// Something that formats without nesting.
+    Leaf(&'a dyn fmt::Debug),
+    /// A nested value.
+    Value(&'a ReplayValue),
+    /// The closing text of a group.
+    Close(&'static str),
+}
+
+/// Exactly what `#[derive(Debug)]` renders, `{:#?}` included.
+impl fmt::Debug for ReplayValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use DebugStep::{Close, Leaf, Member, Open, Text, Value};
+
+        fn new_line(f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
+            f.write_str("\n")?;
+            (0..depth).try_for_each(|_| f.write_str("    "))
+        }
+
+        let pretty = f.alternate();
+        let mut depth = 0_usize;
+        // Whether the innermost open group has no member yet. One flag is
+        // enough: a group that just closed is itself a member of its parent.
+        let mut empty = true;
+        let mut pending = vec![Value(self)];
+        while let Some(step) = pending.pop() {
+            // Steps are pushed in reading order, then turned around to pop so.
+            let mark = pending.len();
+            match step {
+                Open(text) => {
+                    f.write_str(text)?;
+                    depth += 1;
+                    empty = true;
+                }
+                Member => {
+                    if !empty {
+                        f.write_str(if pretty { "," } else { ", " })?;
+                    }
+                    if pretty {
+                        new_line(f, depth)?;
+                    }
+                    empty = false;
+                }
+                Text(text) => f.write_str(text)?,
+                Leaf(leaf) => leaf.fmt(f)?,
+                Close(text) => {
+                    depth -= 1;
+                    if pretty && !empty {
+                        f.write_str(",")?;
+                        new_line(f, depth)?;
+                    }
+                    f.write_str(text)?;
+                    empty = false;
+                }
+                Value(Self::Null) => f.write_str("Null")?,
+                Value(Self::Bool(value)) => {
+                    pending.extend([Open("Bool("), Member, Leaf(value), Close(")")]);
+                }
+                Value(Self::Int(value)) => {
+                    pending.extend([Open("Int("), Member, Leaf(value), Close(")")]);
+                }
+                Value(Self::Float(value)) => {
+                    pending.extend([Open("Float("), Member, Leaf(value), Close(")")]);
+                }
+                Value(Self::Str(value)) => {
+                    pending.extend([Open("Str("), Member, Leaf(value), Close(")")]);
+                }
+                Value(Self::Opaque(value)) => {
+                    pending.extend([Open("Opaque("), Member, Leaf(value), Close(")")]);
+                }
+                Value(Self::Bytes(bytes)) => {
+                    pending.extend([Open("Bytes("), Member, Open("[")]);
+                    for byte in bytes {
+                        pending.extend([Member, Leaf(byte)]);
+                    }
+                    pending.extend([Close("]"), Close(")")]);
+                }
+                Value(value @ (Self::Seq(items) | Self::Set(items))) => {
+                    let name = if matches!(value, Self::Seq(_)) {
+                        "Seq("
+                    } else {
+                        "Set("
+                    };
+                    pending.extend([Open(name), Member, Open("[")]);
+                    for item in items {
+                        pending.extend([Member, Value(item)]);
+                    }
+                    pending.extend([Close("]"), Close(")")]);
+                }
+                Value(Self::Map(entries)) => {
+                    pending.extend([Open("Map("), Member, Open("[")]);
+                    for (key, item) in entries {
+                        pending.extend([Member, Open("("), Member, Value(key)]);
+                        pending.extend([Member, Value(item), Close(")")]);
+                    }
+                    pending.extend([Close("]"), Close(")")]);
+                }
+                Value(Self::Record { name, fields }) => {
+                    let (open, close) = if pretty {
+                        ("Record {", "}")
+                    } else {
+                        ("Record { ", " }")
+                    };
+                    pending.extend([Open(open), Member, Text("name: "), Leaf(name)]);
+                    pending.extend([Member, Text("fields: "), Open("[")]);
+                    for (field, item) in fields {
+                        pending.extend([Member, Open("("), Member, Leaf(field)]);
+                        pending.extend([Member, Value(item), Close(")")]);
+                    }
+                    pending.extend([Close("]"), Close(close)]);
+                }
+            }
+            pending[mark..].reverse();
+        }
+        Ok(())
     }
 }
 
@@ -466,66 +783,214 @@ fn frame(tag: u8, body: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(body);
 }
 
-fn encode(value: &ReplayValue, path: &str, out: &mut Vec<u8>) -> Result<(), ReplayProofError> {
-    match value {
-        ReplayValue::Null => out.extend_from_slice(b"n0:"),
-        ReplayValue::Bool(true) => out.extend_from_slice(b"b1:1"),
-        ReplayValue::Bool(false) => out.extend_from_slice(b"b1:0"),
-        ReplayValue::Int(value) => frame(b'i', value.to_string().as_bytes(), out),
-        // The exact IEEE-754 bits, not a shortest round-trip rendering: the
-        // latter folds distinct NaN payloads together, and `-0.0` into `0.0`.
-        ReplayValue::Float(value) => {
-            frame(b'f', format!("{:016x}", value.to_bits()).as_bytes(), out);
-        }
-        ReplayValue::Str(value) => frame(b's', value.as_bytes(), out),
-        ReplayValue::Bytes(value) => frame(b'y', value, out),
-        ReplayValue::Seq(items) => {
-            let mut body = Vec::new();
-            for (index, item) in items.iter().enumerate() {
-                encode(item, &format!("{path}[{index}]"), &mut body)?;
+/// One encoded piece: bytes of its own, then those of its children in order.
+struct EncodedNode {
+    head: Range<usize>,
+    children: Vec<usize>,
+    len: usize,
+}
+
+/// A value's encoding as a tree of pieces, written out once at the end.
+///
+/// A frame starts with the length of its body, and a set or a map is ordered by
+/// its members' bytes, so a frame can only be placed after everything below it.
+/// Building each body in a buffer of its own would copy a deep value once per
+/// level; the tree keeps lengths and order without copying.
+#[derive(Default)]
+struct Encoding {
+    heads: Vec<u8>,
+    nodes: Vec<EncodedNode>,
+}
+
+impl Encoding {
+    fn push(&mut self, head: Range<usize>, children: Vec<usize>) -> usize {
+        let below: usize = children.iter().map(|&child| self.nodes[child].len).sum();
+        let len = head.len() + below;
+        self.nodes.push(EncodedNode {
+            head,
+            children,
+            len,
+        });
+        self.nodes.len() - 1
+    }
+
+    /// A complete frame without children.
+    fn leaf(&mut self, tag: u8, body: &[u8]) -> usize {
+        let start = self.heads.len();
+        frame(tag, body, &mut self.heads);
+        self.push(start..self.heads.len(), Vec::new())
+    }
+
+    /// A frame around `children`.
+    fn group(&mut self, tag: u8, children: Vec<usize>) -> usize {
+        let body: usize = children.iter().map(|&child| self.nodes[child].len).sum();
+        let start = self.heads.len();
+        self.heads.push(tag);
+        self.heads.extend_from_slice(body.to_string().as_bytes());
+        self.heads.push(b':');
+        self.push(start..self.heads.len(), children)
+    }
+
+    /// Order set members or map entries by their own encoded bytes: iteration
+    /// order is not part of the value, and members are not mutually comparable.
+    fn sort(&self, members: &mut [usize]) {
+        members.sort_unstable_by(|&left, &right| self.compare(left, right));
+    }
+
+    fn compare(&self, left: usize, right: usize) -> Ordering {
+        let (mut left, mut right) = (self.pieces(left), self.pieces(right));
+        let (mut a, mut b): (&[u8], &[u8]) = (&[], &[]);
+        loop {
+            // A piece may be empty, so look for one that is not.
+            if a.is_empty() {
+                a = left.find(|piece| !piece.is_empty()).unwrap_or_default();
             }
-            frame(b'l', &body, out);
-        }
-        ReplayValue::Set(items) => {
-            // Ordered by each member's own encoded bytes: iteration order is not
-            // part of the value, and members are not mutually comparable.
-            let mut members = Vec::with_capacity(items.len());
-            for item in items {
-                let mut member = Vec::new();
-                encode(item, &format!("{path}{{}}"), &mut member)?;
-                members.push(member);
+            if b.is_empty() {
+                b = right.find(|piece| !piece.is_empty()).unwrap_or_default();
             }
-            members.sort_unstable();
-            frame(b't', &members.concat(), out);
-        }
-        ReplayValue::Map(entries) => {
-            let mut members = Vec::with_capacity(entries.len());
-            for (key, item) in entries {
-                let mut member = Vec::new();
-                encode(key, &format!("{path}[key]"), &mut member)?;
-                encode(item, &format!("{path}[value]"), &mut member)?;
-                members.push(member);
+            let shared = a.len().min(b.len());
+            if shared == 0 {
+                return a.len().cmp(&b.len());
             }
-            members.sort_unstable();
-            frame(b'm', &members.concat(), out);
-        }
-        ReplayValue::Record { name, fields } => {
-            let mut body = Vec::new();
-            frame(b's', name.as_bytes(), &mut body);
-            for (field, item) in fields {
-                frame(b's', field.as_bytes(), &mut body);
-                encode(item, &format!("{path}.{field}"), &mut body)?;
+            match a[..shared].cmp(&b[..shared]) {
+                Ordering::Equal => (a, b) = (&a[shared..], &b[shared..]),
+                unequal => return unequal,
             }
-            frame(b'd', &body, out);
-        }
-        ReplayValue::Opaque(_) => {
-            return Err(ReplayProofError::Encoding {
-                path: path.to_owned(),
-                kind: value.kind(),
-            });
         }
     }
-    Ok(())
+
+    /// The bytes of `root`, piece by piece in output order.
+    fn pieces(&self, root: usize) -> impl Iterator<Item = &[u8]> {
+        let mut next = Some(root);
+        let mut pending: Vec<std::slice::Iter<'_, usize>> = Vec::new();
+        std::iter::from_fn(move || {
+            while next.is_none() {
+                next = pending.last_mut()?.next().copied();
+                if next.is_none() {
+                    pending.pop();
+                }
+            }
+            let node = &self.nodes[next.take()?];
+            pending.push(node.children.iter());
+            Some(&self.heads[node.head.clone()])
+        })
+    }
+}
+
+/// A container whose children are being encoded.
+struct OpenFrame<'a> {
+    value: &'a ReplayValue,
+    slot: usize,
+    children: Vec<usize>,
+}
+
+/// The path to the child each open frame is at, for an error.
+fn path_to(open: &[OpenFrame<'_>]) -> String {
+    use fmt::Write as _;
+    let mut path = "value".to_owned();
+    for OpenFrame { value, slot, .. } in open {
+        let _ = match value {
+            ReplayValue::Set(_) => write!(path, "{{}}"),
+            ReplayValue::Map(_) if slot.is_multiple_of(2) => write!(path, "[key]"),
+            ReplayValue::Map(_) => write!(path, "[value]"),
+            ReplayValue::Record { fields, .. } => write!(path, ".{}", fields[*slot].0),
+            _ => write!(path, "[{slot}]"),
+        };
+    }
+    path
+}
+
+fn encode(root: &ReplayValue) -> Result<Vec<u8>, ReplayProofError> {
+    let mut encoding = Encoding::default();
+    let mut open: Vec<OpenFrame<'_>> = Vec::new();
+    let mut value = root;
+    let root = loop {
+        // Encode a leaf, or open a container and go down to its first child.
+        let mut done = match value {
+            ReplayValue::Null => encoding.leaf(b'n', b""),
+            ReplayValue::Bool(value) => encoding.leaf(b'b', if *value { b"1" } else { b"0" }),
+            ReplayValue::Int(value) => encoding.leaf(b'i', value.to_string().as_bytes()),
+            // The exact IEEE-754 bits, not a shortest round-trip rendering: the
+            // latter folds distinct NaN payloads together, and `-0.0` into `0.0`.
+            ReplayValue::Float(value) => {
+                encoding.leaf(b'f', format!("{:016x}", value.to_bits()).as_bytes())
+            }
+            ReplayValue::Str(value) => encoding.leaf(b's', value.as_bytes()),
+            ReplayValue::Bytes(value) => encoding.leaf(b'y', value),
+            ReplayValue::Opaque(_) => {
+                return Err(ReplayProofError::Encoding {
+                    path: path_to(&open),
+                    kind: value.kind(),
+                });
+            }
+            ReplayValue::Seq(_)
+            | ReplayValue::Set(_)
+            | ReplayValue::Map(_)
+            | ReplayValue::Record { .. } => {
+                let mut frame = OpenFrame {
+                    value,
+                    slot: 0,
+                    children: Vec::with_capacity(value.child_count()),
+                };
+                if let ReplayValue::Record { name, fields } = value {
+                    frame.children.push(encoding.leaf(b's', name.as_bytes()));
+                    if let Some((field, _)) = fields.first() {
+                        frame.children.push(encoding.leaf(b's', field.as_bytes()));
+                    }
+                }
+                if let Some(first) = value.child(0) {
+                    open.push(frame);
+                    value = first;
+                    continue;
+                }
+                close(&mut encoding, frame)
+            }
+        };
+        // Hand it to its parent, and close every parent it completes.
+        while let Some(mut parent) = open.pop() {
+            parent.children.push(done);
+            parent.slot += 1;
+            if let Some(next) = parent.value.child(parent.slot) {
+                if let ReplayValue::Record { fields, .. } = parent.value {
+                    let field = fields[parent.slot].0.as_bytes();
+                    parent.children.push(encoding.leaf(b's', field));
+                }
+                open.push(parent);
+                value = next;
+                break;
+            }
+            done = close(&mut encoding, parent);
+        }
+        if open.is_empty() {
+            break done;
+        }
+    };
+    let mut out = Vec::with_capacity(encoding.nodes[root].len);
+    encoding
+        .pieces(root)
+        .for_each(|piece| out.extend_from_slice(piece));
+    Ok(out)
+}
+
+fn close(encoding: &mut Encoding, frame: OpenFrame<'_>) -> usize {
+    let mut children = frame.children;
+    match frame.value {
+        ReplayValue::Set(_) => {
+            encoding.sort(&mut children);
+            encoding.group(b't', children)
+        }
+        ReplayValue::Map(_) => {
+            // An entry sorts as one member: its key's bytes, then its value's.
+            let mut entries: Vec<usize> = children
+                .chunks(2)
+                .map(|entry| encoding.push(0..0, entry.to_vec()))
+                .collect();
+            encoding.sort(&mut entries);
+            encoding.group(b'm', entries)
+        }
+        ReplayValue::Record { .. } => encoding.group(b'd', children),
+        _ => encoding.group(b'l', children),
+    }
 }
 
 /// Encode `value` to type-tagged, order-stable, length-framed bytes.
@@ -542,9 +1007,7 @@ fn encode(value: &ReplayValue, path: &str, out: &mut Vec<u8>) -> Result<(), Repl
 /// [`ReplayProofError::Encoding`] for a [`ReplayValue::Opaque`] anywhere in the
 /// value, naming the path that reached it.
 pub fn canonical_bytes(value: &ReplayValue) -> Result<Vec<u8>, ReplayProofError> {
-    let mut out = Vec::new();
-    encode(value, "value", &mut out)?;
-    Ok(out)
+    encode(value)
 }
 
 /// The canonical digest of `value`.
@@ -1739,5 +2202,294 @@ mod tests {
             .record(&log)
             .unwrap();
         assert_ne!(one.digest(), two.digest());
+    }
+
+    /// `depth` levels, turning through every kind of container.
+    fn deep(depth: usize) -> ReplayValue {
+        let mut value = ReplayValue::Int(7);
+        for level in 0..depth {
+            value = match level % 5 {
+                0 => ReplayValue::Seq(vec![value]),
+                1 => ReplayValue::Set(vec![value, ReplayValue::Int(1)]),
+                2 => ReplayValue::Map(vec![(ReplayValue::Null, value)]),
+                3 => ReplayValue::Map(vec![(value, ReplayValue::Null)]),
+                _ => ReplayValue::Record {
+                    name: "r".to_owned(),
+                    fields: vec![("f".to_owned(), value)],
+                },
+            };
+        }
+        value
+    }
+
+    const DEPTHS: [usize; 2] = [20_000, 200_000];
+
+    #[test]
+    fn a_deep_value_drops() {
+        for depth in DEPTHS {
+            drop(deep(depth));
+        }
+    }
+
+    #[test]
+    fn a_deep_value_encodes() {
+        for depth in DEPTHS {
+            let mut value = ReplayValue::Int(7);
+            let mut heads = Vec::new();
+            let mut len = b"i1:7".len();
+            for _ in 0..depth {
+                value = ReplayValue::Seq(vec![value]);
+                let head = format!("l{len}:");
+                len += head.len();
+                heads.push(head);
+            }
+            let bytes = canonical_bytes(&value);
+            std::mem::forget(value);
+            heads.reverse();
+            assert_eq!(bytes.unwrap(), (heads.concat() + "i1:7").into_bytes());
+
+            let value = deep(depth);
+            let bytes = canonical_bytes(&value);
+            std::mem::forget(value);
+            assert!(bytes.unwrap().len() > depth);
+        }
+    }
+
+    #[test]
+    fn a_deep_opaque_names_its_whole_path() {
+        for depth in DEPTHS {
+            let mut value = ReplayValue::Opaque("Thing".to_owned());
+            for _ in 0..depth {
+                value = ReplayValue::Seq(vec![ReplayValue::Null, value]);
+            }
+            let result = canonical_bytes(&value);
+            std::mem::forget(value);
+            assert_eq!(
+                result,
+                Err(ReplayProofError::Encoding {
+                    path: format!("value{}", "[1]".repeat(depth)),
+                    kind: "Thing".to_owned(),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_deep_value_clones() {
+        for depth in DEPTHS {
+            let value = deep(depth);
+            let copy = value.clone();
+            let same = canonical_bytes(&copy) == canonical_bytes(&value);
+            std::mem::forget((value, copy));
+            assert!(same);
+        }
+    }
+
+    #[test]
+    fn deep_values_compare() {
+        for depth in DEPTHS {
+            let (left, right, other) = (deep(depth), deep(depth), deep(depth + 5));
+            let (same, different) = (left == right, left == other);
+            std::mem::forget((left, right, other));
+            assert!(same);
+            assert!(!different);
+        }
+    }
+
+    #[test]
+    fn a_deep_value_formats() {
+        for depth in DEPTHS {
+            let mut value = ReplayValue::Null;
+            for _ in 0..depth {
+                value = ReplayValue::Seq(vec![value]);
+            }
+            let text = format!("{value:?}");
+            std::mem::forget(value);
+            assert_eq!(
+                text,
+                format!("{}Null{}", "Seq([".repeat(depth), "])".repeat(depth))
+            );
+        }
+    }
+
+    #[test]
+    fn a_deep_payload_replays_and_reports_its_divergence() {
+        struct Last(ReplayValue);
+        impl ReplayGraph for Last {
+            fn apply(&mut self, event: &ReplayEvent) {
+                self.0 = event.payload.clone();
+            }
+            fn observe(&self) -> ReplayObservation {
+                ReplayObservation::new().with("last", self.0.clone())
+            }
+        }
+        struct Fixed;
+        impl ReplayGraph for Fixed {
+            fn apply(&mut self, _event: &ReplayEvent) {}
+            fn observe(&self) -> ReplayObservation {
+                ReplayObservation::new().with("last", deep(DEPTHS[0]))
+            }
+        }
+        let log = ReplayLog::from_records([("set", deep(DEPTHS[1]))]).unwrap();
+        let fingerprint = ReplayHarness::new(|| Last(ReplayValue::Null))
+            .prove(&log, 2)
+            .unwrap();
+        let divergences = ReplayHarness::new(|| Fixed)
+            .check(&log, &fingerprint)
+            .unwrap();
+        let preview = divergences[0].preview.as_ref().unwrap();
+        assert_eq!(preview.chars().count(), PREVIEW_LIMIT);
+    }
+
+    /// The derived implementations and the recursive encoder that the
+    /// hand-written ones replaced, as the reference for shallow values.
+    mod reference {
+        #[derive(Debug, Clone, PartialEq)]
+        pub enum Twin {
+            Null,
+            Bool(bool),
+            Int(i128),
+            Float(f64),
+            Str(String),
+            Bytes(Vec<u8>),
+            Seq(Vec<Twin>),
+            Set(Vec<Twin>),
+            Map(Vec<(Twin, Twin)>),
+            Record {
+                name: String,
+                fields: Vec<(String, Twin)>,
+            },
+            Opaque(String),
+        }
+
+        impl Twin {
+            pub fn value(&self) -> super::ReplayValue {
+                use super::ReplayValue as V;
+                let all = |items: &[Self]| items.iter().map(Self::value).collect();
+                match self {
+                    Self::Null => V::Null,
+                    Self::Bool(value) => V::Bool(*value),
+                    Self::Int(value) => V::Int(*value),
+                    Self::Float(value) => V::Float(*value),
+                    Self::Str(value) => V::Str(value.clone()),
+                    Self::Bytes(value) => V::Bytes(value.clone()),
+                    Self::Seq(items) => V::Seq(all(items)),
+                    Self::Set(items) => V::Set(all(items)),
+                    Self::Map(entries) => V::Map(
+                        entries
+                            .iter()
+                            .map(|(key, item)| (key.value(), item.value()))
+                            .collect(),
+                    ),
+                    Self::Record { name, fields } => V::Record {
+                        name: name.clone(),
+                        fields: fields
+                            .iter()
+                            .map(|(field, item)| (field.clone(), item.value()))
+                            .collect(),
+                    },
+                    Self::Opaque(name) => V::Opaque(name.clone()),
+                }
+            }
+
+            pub fn encode(&self, path: &str) -> Result<Vec<u8>, (String, String)> {
+                let frame = |tag: char, body: &[u8]| {
+                    let mut out = format!("{tag}{}:", body.len()).into_bytes();
+                    out.extend_from_slice(body);
+                    out
+                };
+                Ok(match self {
+                    Self::Null => frame('n', b""),
+                    Self::Bool(value) => frame('b', if *value { b"1" } else { b"0" }),
+                    Self::Int(value) => frame('i', value.to_string().as_bytes()),
+                    Self::Float(value) => {
+                        frame('f', format!("{:016x}", value.to_bits()).as_bytes())
+                    }
+                    Self::Str(value) => frame('s', value.as_bytes()),
+                    Self::Bytes(value) => frame('y', value),
+                    Self::Seq(items) => {
+                        let mut body = Vec::new();
+                        for (index, item) in items.iter().enumerate() {
+                            body.extend(item.encode(&format!("{path}[{index}]"))?);
+                        }
+                        frame('l', &body)
+                    }
+                    Self::Set(items) => {
+                        let mut members = items
+                            .iter()
+                            .map(|item| item.encode(&format!("{path}{{}}")))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        members.sort_unstable();
+                        frame('t', &members.concat())
+                    }
+                    Self::Map(entries) => {
+                        let mut members = Vec::new();
+                        for (key, item) in entries {
+                            let mut member = key.encode(&format!("{path}[key]"))?;
+                            member.extend(item.encode(&format!("{path}[value]"))?);
+                            members.push(member);
+                        }
+                        members.sort_unstable();
+                        frame('m', &members.concat())
+                    }
+                    Self::Record { name, fields } => {
+                        let mut body = frame('s', name.as_bytes());
+                        for (field, item) in fields {
+                            body.extend(frame('s', field.as_bytes()));
+                            body.extend(item.encode(&format!("{path}.{field}"))?);
+                        }
+                        frame('d', &body)
+                    }
+                    Self::Opaque(name) => return Err((path.to_owned(), name.clone())),
+                })
+            }
+        }
+    }
+
+    fn twins() -> impl proptest::strategy::Strategy<Value = reference::Twin> {
+        use proptest::collection::vec;
+        use proptest::prelude::*;
+        use reference::Twin;
+        // Small alphabets, so that set members and map keys often collide.
+        let leaf = prop_oneof![
+            4 => Just(Twin::Null),
+            4 => any::<bool>().prop_map(Twin::Bool),
+            4 => (-12_i128..12).prop_map(Twin::Int),
+            2 => prop_oneof![Just(0.0), Just(-0.0), Just(f64::NAN), Just(1.5)]
+                .prop_map(Twin::Float),
+            4 => "[ab\n\"]{0,3}".prop_map(Twin::Str),
+            4 => vec(0_u8..3, 0..3).prop_map(Twin::Bytes),
+            1 => Just(Twin::Opaque("Thing".to_owned())),
+        ];
+        leaf.prop_recursive(6, 60, 4, |inner| {
+            prop_oneof![
+                vec(inner.clone(), 0..4).prop_map(Twin::Seq),
+                vec(inner.clone(), 0..4).prop_map(Twin::Set),
+                vec((inner.clone(), inner.clone()), 0..4).prop_map(Twin::Map),
+                ("[AB]{0,2}", vec(("[ab]{0,2}", inner), 0..4))
+                    .prop_map(|(name, fields)| Twin::Record { name, fields }),
+            ]
+        })
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(2_000))]
+
+        #[test]
+        fn a_shallow_value_behaves_as_the_derived_twin(left in twins(), right in twins()) {
+            let (a, b) = (left.value(), right.value());
+            let encoded = canonical_bytes(&a).map_err(|error| match error {
+                ReplayProofError::Encoding { path, kind } => (path, kind),
+                other => panic!("{other}"),
+            });
+            proptest::prop_assert_eq!(encoded, left.encode("value"));
+            proptest::prop_assert_eq!(format!("{a:?}"), format!("{left:?}"));
+            proptest::prop_assert_eq!(format!("{a:#?}"), format!("{left:#?}"));
+            proptest::prop_assert_eq!(format!("{a:#06x?}"), format!("{left:#06x?}"));
+            proptest::prop_assert_eq!(format!("{:#?}", Some(&a)), format!("{:#?}", Some(&left)));
+            proptest::prop_assert_eq!(format!("{:?}", a.clone()), format!("{left:?}"));
+            proptest::prop_assert_eq!(a == b, left == right);
+            proptest::prop_assert_eq!(a.clone() == a, left.clone() == left);
+        }
     }
 }

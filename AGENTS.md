@@ -135,7 +135,12 @@ this repo.
   type-tagged, length-framed, order-stable encoding over `ReplayValue`;
   `ReplayValue::Opaque` is the residual dynamic case and fails loudly rather than
   degrading to a `Debug` rendering that would embed an address and report a FALSE
-  divergence every run. Optional (MAY) row in `coverage.json`
+  divergence every run. Host values nest without a bound, so `ReplayValue`'s
+  `Drop`, `Clone`, `PartialEq`, `Debug` and encoder are hand-written with a heap
+  stack; never go back to a derive or a recursive helper there. `Drop` sits on the
+  public enum: variants construct and match as usual, but a payload is taken out
+  with `&mut` + `mem::take`, not by a moving pattern. Optional (MAY) row in
+  `coverage.json`
 - `src/outbox.rs` — storage-independent durable outbox (`#lzdurableoutbox`): `OutboxStore` ordered-byte boundary, shared `Outbox<S>` append/ack/prune/replay protocol, in-memory backend, and `durable-sqlite` adapter (`SqliteStore::open` sets `SQLITE_STORE_BUSY_TIMEOUT`; every op is one autocommit statement, and `clippy.toml` bans deferred `rusqlite` transactions — `#lazilysqlitestoreopen`)
 - `tests/ingress_family_conformance.rs` — the ingress contract
   (`#designimplementtransport`) replayed against **all three flavors** through one
