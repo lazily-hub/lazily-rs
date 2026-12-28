@@ -389,6 +389,11 @@ pub(crate) struct ComputedNode {
     /// dependency cycles (a slot that reads itself directly or transitively)
     /// before the pull-based recompute walk overflows the stack.
     pub(crate) in_progress: bool,
+    /// Whether a computed panicked while the latest recompute read it, which may
+    /// have caught that. The next refresh recomputes then: the other computed may
+    /// be back at a value that is no change to anyone else. For an effect,
+    /// `EffectNode::force_run` says the same.
+    pub(crate) saw_panic: bool,
     /// `#lzcellkernel` — whether this formula is **eager**: a puller
     /// effect keeps it materialized after every invalidation. Lands in the
     /// existing padding beside `dirty`/`force_recompute`/`in_progress`, so the
@@ -436,7 +441,8 @@ pub(crate) struct EffectNode {
     pub(crate) dependencies: EdgeVec,
     /// Cleanup returned by the latest effect run, if any.
     pub(crate) cleanup: Option<Box<dyn FnOnce()>>,
-    /// Whether this scheduled effect must run without dependency freshness checks.
+    /// Whether the next run needs no dependency freshness check: when the effect
+    /// is scheduled for certain, or was stopped by a panic or caught one.
     pub(crate) force_run: bool,
     /// #lzspecrevisionengine: the revision at which the latest run started.
     pub(crate) ran_at: u64,
@@ -617,6 +623,8 @@ struct TrackGuard<'a> {
     /// Of both, before the refresh. It runs user code, which may dispose either
     /// of them and give its id to another node.
     generations: [u64; 2],
+    /// Until the refresh has returned.
+    panicked: bool,
 }
 
 impl Drop for TrackGuard<'_> {
@@ -625,26 +633,27 @@ impl Drop for TrackGuard<'_> {
         let ids = [self.dependency_id, self.reader];
         if ids.map(|id| Context::generation_locked(&inner, id)) == self.generations {
             Context::register_dependency_locked(&mut inner, self.dependency_id, self.reader);
-            if inner.revision_mode {
-                self.note_failure(&mut inner);
+            if self.panicked {
+                self.note_panic(&mut inner);
             }
         }
     }
 }
 
 impl TrackGuard<'_> {
-    /// #lzspecrevisionengine: an effect may catch the panic of the refresh and
-    /// carry on. See `EffectNode::failed_at`.
-    fn note_failure(&self, inner: &mut ContextInner) {
-        let revision = inner.revision;
-        let failed = matches!(
-            Context::get_node(&inner.nodes, self.dependency_id),
-            Some(Node::Computed(slot)) if !slot.is_fresh(true, revision)
-        );
-        if failed
-            && let Some(Node::Effect(effect)) = Context::get_node_mut(&mut inner.nodes, self.reader)
-        {
-            effect.failed_at = Some(revision);
+    /// The reader may catch the panic of the refresh and carry on. A panic has no
+    /// value to compare the next one with, so the next write that reaches the
+    /// reader runs it again.
+    #[cold]
+    fn note_panic(&self, inner: &mut ContextInner) {
+        let (revision_mode, revision) = (inner.revision_mode, inner.revision);
+        match Context::get_node_mut(&mut inner.nodes, self.reader) {
+            // #lzspecrevisionengine: there the computed that panicked keeps
+            // `force_recompute`, and its next value counts as changed.
+            Some(Node::Computed(slot)) => slot.saw_panic = !revision_mode,
+            Some(Node::Effect(effect)) if revision_mode => effect.failed_at = Some(revision),
+            Some(Node::Effect(effect)) => effect.force_run = true,
+            _ => {}
         }
     }
 }
@@ -699,7 +708,7 @@ impl Drop for RefreshGuard<'_> {
             // #lzspecrevisionengine: a panic stopped the refresh. What the slot
             // has read by then does not tell when to try again, and its next
             // value is news to who caught the panic, whatever it is.
-            slot.force_recompute |= revision_mode && slot.verified_at != revision;
+            slot.force_recompute |= revision_mode && !slot.is_fresh(true, revision);
         }
     }
 }
@@ -849,7 +858,7 @@ impl Context {
     /// too, which is about to read the new value, and an effect would run a
     /// second time for the same write.
     fn track_read(&self, dependency_id: SlotId, reader: SlotId) {
-        let guard = {
+        let mut guard = {
             let mut inner = self.inner.borrow_mut();
             let stale = match Self::get_node(&inner.nodes, dependency_id) {
                 Some(Node::Computed(slot)) => !slot.is_fresh(inner.revision_mode, inner.revision),
@@ -864,9 +873,11 @@ impl Context {
                 dependency_id,
                 reader,
                 generations: [dependency_id, reader].map(|id| Self::generation_locked(&inner, id)),
+                panicked: true,
             }
         };
         self.refresh_slot(dependency_id);
+        guard.panicked = false;
         drop(guard);
     }
 
@@ -1159,6 +1170,7 @@ impl Context {
             dirty: false,
             force_recompute: false,
             in_progress: false,
+            saw_panic: false,
             eager: false,
             verified_at: 0,
             changed_at: 0,
@@ -1423,7 +1435,7 @@ impl Context {
                     || slot.force_recompute
                     || Self::any_changed_since(&inner, &slot.dependencies, |_| slot.verified_at)
             } else {
-                slot.value.is_none() || slot.force_recompute || dependency_changed
+                slot.value.is_none() || slot.force_recompute || slot.saw_panic || dependency_changed
             }
         };
 
@@ -1476,6 +1488,7 @@ impl Context {
                 _ => panic!("get_slot called on non-slot id"),
             };
             old_deps = std::mem::take(&mut slot.dependencies);
+            slot.saw_panic = false;
             compute = Rc::clone(&slot.compute);
             // The list this described is gone; its index must go with it.
             // `is_empty` first: with no promoted node anywhere this is a
@@ -1921,7 +1934,7 @@ impl Context {
                         roots.extend_from_slice(&c.dependents);
                     }
                 }
-                Self::mark_frontier_locked(&mut inner, &roots);
+                Self::mark_frontier_locked(&mut inner, &roots, true);
             }
 
             // Collect clear roots from all cleared cells.
@@ -2850,20 +2863,22 @@ impl Context {
             // every set_cell — 10.7ms per publish at width 1M — even when
             // nothing downstream was read. The graph is acyclic, so marking
             // cannot reach `id` again and observe the borrowed-out list.
-            match Self::get_node_mut(&mut inner_mut.nodes, id) {
+            let written = match Self::get_node_mut(&mut inner_mut.nodes, id) {
                 Some(Node::Source(c)) if c.dependents.is_empty() => return false,
                 Some(Node::Computed(s)) if s.dependents.is_empty() => return false,
                 Some(Node::Source(c)) => {
-                    std::mem::swap(&mut c.dependents, &mut inner_mut.roots_scratch)
+                    std::mem::swap(&mut c.dependents, &mut inner_mut.roots_scratch);
+                    true
                 }
                 Some(Node::Computed(s)) => {
-                    std::mem::swap(&mut s.dependents, &mut inner_mut.roots_scratch)
+                    std::mem::swap(&mut s.dependents, &mut inner_mut.roots_scratch);
+                    false
                 }
                 _ => return false,
-            }
+            };
             let roots = std::mem::take(&mut inner.roots_scratch);
             inner.effects_scratch.clear();
-            Self::mark_frontier_locked(&mut inner, &roots);
+            Self::mark_frontier_locked(&mut inner, &roots, written);
             inner.roots_scratch = roots;
             // put the list back on its node
             let inner_mut = &mut *inner;
@@ -2913,11 +2928,14 @@ impl Context {
             return;
         }
         inner.effects_scratch.clear();
-        Self::mark_frontier_locked(inner, dependents);
+        Self::mark_frontier_locked(inner, dependents, true);
         inner.effects_scratch.clear();
     }
 
-    fn mark_frontier_locked(inner: &mut ContextInner, roots: &[SlotId]) {
+    /// `written` is false when a refresh found a new value. That comes from a
+    /// write that was marked already, so it is no news to who has read a computed
+    /// since and saw it panic. See [`rearm_after_panic`](Self::rearm_after_panic).
+    fn mark_frontier_locked(inner: &mut ContextInner, roots: &[SlotId], written: bool) {
         let nodes = &mut inner.nodes;
         let stack = &mut inner.mark_scratch;
         let effects = &mut inner.effects_scratch;
@@ -2928,6 +2946,9 @@ impl Context {
         while let Some((id, force)) = stack.pop() {
             match Self::get_node_mut(nodes, id) {
                 Some(Node::Computed(slot)) => {
+                    if !written && slot.force_recompute {
+                        continue;
+                    }
                     let should_propagate = !slot.dirty || (force && !slot.force_recompute);
                     slot.dirty = true;
                     if force {
@@ -2960,7 +2981,9 @@ impl Context {
         while let Some((id, _)) = stack.pop() {
             match Self::get_node_mut(nodes, id) {
                 Some(Node::Computed(slot)) => {
-                    if slot.value.is_none() && !slot.dirty {
+                    // Its readers were told already and have not read it since.
+                    // After a panic they have: see `rearm_after_panic`.
+                    if slot.value.is_none() && !slot.dirty && !slot.force_recompute {
                         continue;
                     }
                     slot.value = AnyValue::None;

@@ -41,6 +41,11 @@ fn checked(ctx: &Context, s: Source<i32>) -> Computed<i32> {
     })
 }
 
+/// The value of a computed, or -1 when it panics.
+fn caught(cx: &Compute, value: &Computed<i32>) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| cx.get(value))).unwrap_or(-1)
+}
+
 /// An effect that logs what `read` returns.
 fn log_effect(ctx: &Context, read: impl Fn(&Compute) -> i32 + 'static) -> Log {
     let log = Log::default();
@@ -316,21 +321,161 @@ fn an_effect_that_catches_and_reads_the_source_too() {
 #[test]
 fn the_value_from_before_the_panic() {
     for direct in [true, false] {
-        let ctx = Context::with_revision_engine();
+        both_engines(|ctx| {
+            let s = ctx.source(1);
+            let value = checked(ctx, s);
+            let next = ctx.computed(move |cx| cx.get(&value));
+            let from = if direct { value } else { next };
+            let read = move |cx: &Compute| caught(cx, &from);
+            ctx.get(&from);
+            ctx.set(&s, -1);
+            let caught = ctx.computed(read);
+            let log = log_effect(ctx, read);
+            assert_eq!(ctx.get(&caught), -1);
+            ctx.set(&s, 1);
+            assert_eq!(ctx.get(&caught), 1);
+            assert_eq!(*log.borrow(), [-1, 1]);
+        });
+    }
+}
+
+/// The same for an effect that saw that value itself before the panic.
+#[test]
+fn back_to_the_value_from_before_the_panic() {
+    both_engines(|ctx| {
         let s = ctx.source(1);
-        let value = checked(&ctx, s);
-        let next = ctx.computed(move |cx| cx.get(&value));
-        let from = if direct { value } else { next };
-        let read =
-            move |cx: &Compute| catch_unwind(AssertUnwindSafe(|| cx.get(&from))).unwrap_or(-1);
-        ctx.get(&from);
-        ctx.set(&s, -1);
-        let caught = ctx.computed(read);
-        let log = log_effect(&ctx, read);
-        assert_eq!(ctx.get(&caught), -1);
-        ctx.set(&s, 1);
-        assert_eq!(ctx.get(&caught), 1);
-        assert_eq!(*log.borrow(), [-1, 1]);
+        let value = checked(ctx, s);
+        let log = log_effect(ctx, move |cx| caught(cx, &value));
+        for input in [-1, -2, 1] {
+            let _ = panic_of(|| ctx.set(&s, input));
+        }
+        assert_eq!(*log.borrow(), [1, -1, 1]);
+    });
+}
+
+/// The computed has no value before its first panic, or an old one.
+#[test]
+fn a_computed_that_recovers() {
+    for (first, through_a_computed) in [(-1, false), (3, false), (-1, true), (3, true)] {
+        both_engines(|ctx| {
+            let s = ctx.source(first);
+            let trigger = ctx.source(0);
+            let checked = checked(ctx, s);
+            let value = ctx.computed(move |cx| cx.get(&checked).min(4));
+            let read = move |cx: &Compute| {
+                cx.get(&trigger);
+                caught(cx, &value)
+            };
+            let log = if through_a_computed {
+                let caught = ctx.computed(read);
+                log_effect(ctx, move |cx| cx.get(&caught))
+            } else {
+                log_effect(ctx, read)
+            };
+            // An effect on a computed checks what that one reads before it runs.
+            let _ = panic_of(|| {
+                ctx.batch(|ctx| {
+                    ctx.set(&trigger, 1);
+                    ctx.set(&s, -2);
+                })
+            });
+            let runs = log.borrow().len();
+            // The last write changes nothing, and is no longer a recovery.
+            for input in [3, 4, 5] {
+                ctx.set(&s, input);
+            }
+            assert_eq!(log.borrow()[runs..], [3, 4], "{first}");
+        });
+    }
+}
+
+/// Once a computed that caught a panic has run again, only a change of what it
+/// reads recomputes it.
+#[test]
+fn recomputes_after_a_caught_panic() {
+    both_engines(|ctx| {
+        let s = ctx.source(-1);
+        let value = checked(ctx, s);
+        let half = ctx.computed(move |cx| cx.get(&value) / 2);
+        let computes = Rc::new(Cell::new(0));
+        let count = Rc::clone(&computes);
+        let catches = ctx.computed(move |cx| {
+            count.set(count.get() + 1);
+            caught(cx, &half)
+        });
+        for (input, want) in [(-1, -1), (2, 1), (3, 1), (4, 2)] {
+            ctx.set(&s, input);
+            assert_eq!(ctx.get(&catches), want);
+        }
+        assert_eq!(computes.get(), 3);
+    });
+}
+
+/// An effect that waited while another one was stopped did not see the panic.
+/// For that one nothing changed when the old value is back.
+#[test]
+fn a_waiting_effect_that_missed_the_panic() {
+    let ctx = Context::new();
+    let s = ctx.source(1);
+    let value = checked(&ctx, s);
+    let logs = [(); 2].map(|()| log_effect(&ctx, move |cx| caught(cx, &value)));
+    assert_eq!(panic_of(|| ctx.set(&s, -1)), "computed");
+    ctx.set(&s, 1);
+    let runs: usize = logs.iter().map(|log| log.borrow().len()).sum();
+    assert_eq!(runs, 3, "only the one that was stopped runs again");
+}
+
+/// Another effect brings up to date what the computed that panicked depends on
+/// too. That is no second change for the effect that caught the panic.
+#[test]
+fn one_run_for_a_caught_panic() {
+    both_engines(|ctx| {
+        let s = ctx.source(1);
+        let value = checked(ctx, s);
+        let doubled = ctx.computed(move |cx| cx.get(&s) * 2);
+        let sum = ctx.computed(move |cx| cx.get(&value) + cx.get(&doubled));
+        let before = log_effect(ctx, move |cx| cx.get(&doubled));
+        let log = log_effect(ctx, move |cx| caught(cx, &sum));
+        let after = log_effect(ctx, move |cx| cx.get(&doubled));
+        assert_eq!(panic_of(|| ctx.set(&s, -1)), "computed");
+        for input in [-2, -3, -4, 2] {
+            assert_eq!(panic_of(|| ctx.set(&s, input)), "");
+        }
+        assert_eq!(*log.borrow(), [3, -1, -1, -1, 6]);
+        assert_eq!(before.borrow().last(), Some(&4));
+        assert_eq!(after.borrow().last(), Some(&4));
+    });
+}
+
+/// A computed that was cleared has no value while it panics.
+#[test]
+fn a_cleared_computed_that_panics() {
+    for catches in [false, true] {
+        both_engines(|ctx| {
+            let input = Rc::new(Cell::new(0));
+            let outside = Rc::clone(&input);
+            let reader = ctx.computed(move |_| outside.get());
+            let value = ctx.computed(move |cx| match cx.get(&reader) {
+                1 | 2 => raise("computed"),
+                value => value,
+            });
+            let log = log_effect(ctx, move |cx| {
+                if catches {
+                    caught(cx, &value)
+                } else {
+                    cx.get(&value)
+                }
+            });
+            for bad in [1, 2] {
+                input.set(bad);
+                let want = if catches { "" } else { "computed" };
+                assert_eq!(panic_of(|| reader.clear(ctx)), want);
+            }
+            input.set(3);
+            reader.clear(ctx);
+            let want: &[i32] = if catches { &[0, -1, -1, 3] } else { &[0, 3] };
+            assert_eq!(*log.borrow(), want);
+        });
     }
 }
 
@@ -509,6 +654,26 @@ fn an_eager_computed() {
     });
 }
 
+/// How many random graphs to check.
+fn seeds() -> u64 {
+    std::env::var("EFFECT_PANIC_SEEDS")
+        .map(|seeds| seeds.parse().expect("a number"))
+        .unwrap_or(200)
+}
+
+/// Random numbers below a bound.
+fn random(seed: u64) -> impl Fn(usize) -> usize {
+    let state = Cell::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    move |bound| {
+        let mut x = state.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        state.set(x);
+        (x >> 32) as usize % bound
+    }
+}
+
 /// Computeds over two sources that read what comes before them and panic for
 /// some values. After a write that does not panic, every effect has seen what a
 /// plain computation gives, unless that panics.
@@ -535,20 +700,9 @@ fn random_graphs() {
         }
     }
 
-    let seeds = std::env::var("EFFECT_PANIC_SEEDS")
-        .map(|seeds| seeds.parse().expect("a number"))
-        .unwrap_or(200u64);
     let mut panics = 0;
-    for seed in 0..seeds {
-        let state = Cell::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        let random = |bound: usize| {
-            let mut x = state.get();
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            state.set(x);
-            (x >> 32) as usize % bound
-        };
+    for seed in 0..seeds() {
+        let random = random(seed);
         let mut reads = vec![Vec::new(); SOURCES];
         for node in SOURCES..SOURCES + 3 + random(5) {
             reads.push((0..1 + random(3)).map(|_| random(node)).collect::<Vec<_>>());
@@ -591,4 +745,172 @@ fn random_graphs() {
         }
     }
     assert!(panics > 100, "the random graphs panic");
+}
+
+/// The same with computeds and effects that catch panics, and with clears. A
+/// caught panic counts as a value of its own: after a write that does not panic,
+/// an effect ran once if something it read changed, and never more than once.
+#[test]
+fn random_graphs_with_caught_panics() {
+    const SOURCES: usize = 3;
+    type Outcome = Option<i32>;
+    /// What an effect saw in each of its runs.
+    type Runs = Rc<RefCell<Vec<Vec<Outcome>>>>;
+
+    /// A computed: what it reads, and whether it catches a panic of that.
+    type Reads = (Vec<usize>, bool);
+
+    fn compute((from, catches): &Reads, get: &dyn Fn(usize) -> i32) -> i32 {
+        let mut sum = 0;
+        for &read in from {
+            sum += if *catches {
+                catch_unwind(AssertUnwindSafe(|| get(read))).unwrap_or(5)
+            } else {
+                get(read)
+            };
+        }
+        if sum % 5 == 3 {
+            raise("computed");
+        }
+        sum % 7 / 2
+    }
+
+    /// The outcome of a node, `None` for a panic. `inner_catch` is set when a
+    /// computed caught a panic on the way: on a refresh it may not get to, and
+    /// then its reader sees the panic.
+    fn plain(graph: &[Reads], inputs: &[i32], node: usize, inner_catch: &Cell<bool>) -> Outcome {
+        if node < SOURCES {
+            return Some(inputs[node]);
+        }
+        let get = |read| match plain(graph, inputs, read, inner_catch) {
+            Some(value) => value,
+            None => {
+                inner_catch.set(inner_catch.get() || graph[node].1);
+                raise("computed")
+            }
+        };
+        catch_unwind(AssertUnwindSafe(|| compute(&graph[node], &get))).ok()
+    }
+
+    fn reaches(graph: &[Reads], source: usize, node: usize) -> bool {
+        node == source
+            || graph[node]
+                .0
+                .iter()
+                .any(|&read| reaches(graph, source, read))
+    }
+
+    let (mut recoveries, mut exact) = (0, 0);
+    for seed in 0..seeds() {
+        let random = random(seed);
+        let pick =
+            |below: usize| -> Vec<usize> { (0..1 + random(3)).map(|_| random(below)).collect() };
+        let mut graph: Vec<Reads> = vec![(Vec::new(), false); SOURCES];
+        for node in SOURCES..SOURCES + 2 + random(5) {
+            graph.push((pick(node), random(3) == 0));
+        }
+
+        let push = seed % 2 == 0;
+        let ctx = if push {
+            Context::new()
+        } else {
+            Context::with_revision_engine()
+        };
+        let mut inputs: Vec<i32> = (0..SOURCES).map(|_| random(9) as i32).collect();
+        let sources: Vec<Source<i32>> = inputs.iter().map(|&value| ctx.source(value)).collect();
+        let mut nodes: Vec<Computed<i32>> = sources.iter().map(|&s| mirror(&ctx, s)).collect();
+        for reads in &graph[SOURCES..] {
+            let (reads, before) = (reads.clone(), nodes.clone());
+            nodes.push(ctx.computed(move |cx| compute(&reads, &|read| cx.get(&before[read]))));
+        }
+        let effects: Vec<(Vec<usize>, Runs)> = (0..1 + random(3))
+            .map(|_| {
+                let watched = pick(nodes.len());
+                let log = Runs::default();
+                let entries = Rc::clone(&log);
+                let read: Vec<Computed<i32>> = watched.iter().map(|&node| nodes[node]).collect();
+                ctx.effect(move |cx| {
+                    let outcome = |value| catch_unwind(AssertUnwindSafe(|| cx.get(value))).ok();
+                    let outcomes = read.iter().map(outcome).collect();
+                    entries.borrow_mut().push(outcomes);
+                });
+                (watched, log)
+            })
+            .collect();
+
+        // Which effects are up to date. A panic that left a write stopped one of
+        // them, and until a write reaches that one, it has not seen the panic.
+        let mut settled = vec![true; effects.len()];
+        for step in 0..30 {
+            let runs: Vec<usize> = effects.iter().map(|(_, log)| log.borrow().len()).collect();
+            let mut changed = vec![random(SOURCES)];
+            let mut cleared = false;
+            let left = match random(8) {
+                0 => {
+                    cleared = true;
+                    let node = nodes[random(nodes.len())];
+                    panic_of(|| node.clear(&ctx))
+                }
+                1 => {
+                    let node = nodes[random(nodes.len())];
+                    let _ = panic_of(|| ctx.get(&node));
+                    continue;
+                }
+                kind => {
+                    if kind == 2 {
+                        changed.push(random(SOURCES));
+                    }
+                    for &source in &changed {
+                        inputs[source] = (inputs[source] + 1 + random(8) as i32) % 9;
+                    }
+                    panic_of(|| {
+                        ctx.batch(|ctx| {
+                            for &source in &changed {
+                                ctx.set(&sources[source], inputs[source]);
+                            }
+                        })
+                    })
+                }
+            };
+            if !left.is_empty() {
+                settled.fill(false);
+                continue;
+            }
+            for (((watched, log), before), settled) in effects.iter().zip(runs).zip(&mut settled) {
+                let log = log.borrow();
+                let ran = log.len() - before;
+                let place = format!("seed {seed}, step {step}, effect on {watched:?}: {log:?}");
+                assert!(ran <= 1, "{place}");
+                let inner_catch = Cell::new(false);
+                let want: Vec<Outcome> = watched
+                    .iter()
+                    .map(|&node| plain(&graph, &inputs, node, &inner_catch))
+                    .collect();
+                let was_settled = *settled;
+                *settled |= ran > 0 || !(inner_catch.get() || want.contains(&None));
+                if *settled && !inner_catch.get() {
+                    assert_eq!(log.last(), Some(&want), "{place}");
+                }
+                if !was_settled || cleared {
+                    continue;
+                }
+                let last = &log[before - 1];
+                let reached = watched
+                    .iter()
+                    .any(|&node| changed.iter().any(|&s| reaches(&graph, s, node)));
+                if !reached {
+                    assert_eq!(ran, 0, "{place}");
+                } else if !inner_catch.get() {
+                    if last.contains(&None) {
+                        recoveries += usize::from(!want.contains(&None));
+                    } else {
+                        // What it saw were values, so only another one runs it.
+                        assert_eq!(ran, usize::from(*last != want), "{place}");
+                        exact += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(recoveries > 50 && exact > 500, "{recoveries}, {exact}");
 }
