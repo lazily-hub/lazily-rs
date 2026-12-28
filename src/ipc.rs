@@ -719,6 +719,13 @@ impl TryFrom<&str> for NodeKey {
     }
 }
 
+impl core::str::FromStr for NodeKey {
+    type Err = NodeKeyError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::new(value)
+    }
+}
+
 impl serde::Serialize for NodeKey {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.0)
