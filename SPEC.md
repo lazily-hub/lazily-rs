@@ -183,6 +183,7 @@ struct EffectNode {
 - **Memo guard:** Effects scheduled by dirty slot dependencies first validate those slots and skip cleanup/rerun when values are unchanged
 - **Cleanup:** Returning a cleanup closure runs it before the next rerun and on disposal
 - **Panics (`Context`, `ThreadSafeContext`):** A panic of an effect, of its cleanup, or of a computed it reads leaves the `set`, `batch` or `effect` call that ran it. When it is caught, the effects that were still waiting run with the next write, and the one that panicked stays subscribed. An effect or computed that caught the panic of a computed runs again when that computed has a value, also when it is the value from before the panic. In a `Context` an effect that caught one runs with the next write that reaches it, and once for that write. When a batch callback panics, its writes still count, and its panic wins over one of an effect. In a `ThreadSafeContext` the panic leaves the call on the thread that runs the effects, which may not be the thread that wrote
+- **Panics in a teardown scope (all contexts):** A scope that drops disposes all its nodes, also when a cleanup panics. The first panic leaves the drop when all are gone. When the scope drops because its block panics, the panic of the block goes on and those of the cleanups are discarded
 - **Disposal:** `effect.dispose(&ctx)` unsubscribes from dependencies, removes pending scheduled work, and prevents future reruns
 
 ### Signal

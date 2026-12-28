@@ -1,7 +1,7 @@
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
 
 #[cfg(not(feature = "vec_edges"))]
@@ -3114,6 +3114,10 @@ impl GraphNode for Effect {
 ///
 /// Records only ids — 8 bytes per node, no boxing — and reads each node's kind
 /// from the arena at teardown.
+///
+/// A cleanup that panics does not stop the teardown. Its panic leaves the drop
+/// when all nodes are gone; of several, the first. When the scope drops because
+/// of a panic, that one goes on and those of the cleanups are discarded.
 pub struct TeardownScope<'ctx> {
     ctx: &'ctx Context,
     owned: RefCell<Vec<SlotId>>,
@@ -3185,12 +3189,27 @@ impl TeardownScope<'_> {
 
 impl Drop for TeardownScope<'_> {
     fn drop(&mut self) {
-        // Reverse creation order: dependents before what they read, so a scope
-        // does not transiently dangle inside itself while tearing down.
         let owned = std::mem::take(&mut *self.owned.borrow_mut());
-        for id in owned.into_iter().rev() {
-            self.ctx.dispose_id(id);
+        dispose_owned(owned, |id| self.ctx.dispose_id(id));
+    }
+}
+
+/// Ends a teardown scope of any context: disposes all of `owned`, also when a
+/// cleanup panics, and then lets the first panic go on.
+pub(crate) fn dispose_owned(owned: Vec<SlotId>, dispose: impl Fn(SlotId)) {
+    let mut first = None;
+    // Reverse creation order: dependents before what they read, so a scope
+    // does not transiently dangle inside itself while tearing down.
+    for id in owned.into_iter().rev() {
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| dispose(id))) {
+            first.get_or_insert(panic);
         }
+    }
+    // A second panic while the thread unwinds would abort the process.
+    if let Some(panic) = first
+        && !std::thread::panicking()
+    {
+        resume_unwind(panic);
     }
 }
 

@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::context::{GraphNode, Read, SlotId, Write};
+use crate::context::{GraphNode, Read, SlotId, Write, dispose_owned};
 use crate::merge::MergePolicy;
 
 #[cfg(not(feature = "vec_edges"))]
@@ -411,6 +411,9 @@ impl GraphNode for AsyncEffectHandle {
 /// [`ThreadSafeTeardownScope`](crate::ThreadSafeTeardownScope) does: the context
 /// is already an `Arc` over shared state, so owning one is cheap and makes the
 /// scope `Send` and `'static`-able.
+///
+/// A cleanup that panics does not stop the teardown, as in a
+/// [`TeardownScope`](crate::TeardownScope).
 pub struct AsyncTeardownScope {
     ctx: AsyncContext,
     owned: Mutex<Vec<SlotId>>,
@@ -483,11 +486,8 @@ impl AsyncTeardownScope {
 
 impl Drop for AsyncTeardownScope {
     fn drop(&mut self) {
-        // Reverse creation order: dependents before what they read.
         let owned = std::mem::take(&mut *self.owned.lock());
-        for id in owned.into_iter().rev() {
-            self.ctx.dispose_id(id);
-        }
+        dispose_owned(owned, |id| self.ctx.dispose_id(id));
     }
 }
 

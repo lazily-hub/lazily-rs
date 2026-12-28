@@ -61,8 +61,8 @@ use std::time::Instant;
 use crate::cell::{Computed, Source};
 use crate::context::DrainExhaustion;
 use crate::context::GraphNode;
-use crate::context::SlotId;
 use crate::context::{Read, Write};
+use crate::context::{SlotId, dispose_owned};
 use crate::effect::Effect;
 #[cfg(feature = "instrumentation")]
 use crate::instrumentation::ThreadSafeLockSite;
@@ -1943,6 +1943,9 @@ impl<T> Copy for ThreadSafeSignalHandle<T> {}
 /// because the ownership models differ, not by oversight.
 ///
 /// Records only ids and reads each node's kind from the graph at teardown.
+///
+/// A cleanup that panics does not stop the teardown, as in a
+/// [`TeardownScope`](crate::TeardownScope).
 pub struct ThreadSafeTeardownScope {
     ctx: ThreadSafeContext,
     owned: Mutex<Vec<SlotId>>,
@@ -2010,12 +2013,8 @@ impl ThreadSafeTeardownScope {
 
 impl Drop for ThreadSafeTeardownScope {
     fn drop(&mut self) {
-        // Reverse creation order: dependents before what they read, so a scope
-        // never transiently dangles inside itself.
         let owned = std::mem::take(&mut *self.owned.lock());
-        for id in owned.into_iter().rev() {
-            self.ctx.dispose_id(id);
-        }
+        dispose_owned(owned, |id| self.ctx.dispose_id(id));
     }
 }
 
