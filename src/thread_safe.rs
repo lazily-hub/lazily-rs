@@ -330,9 +330,26 @@ struct ThreadSafeContextId(usize);
 
 struct ThreadSafeTrackingFrame {
     context_id: ThreadSafeContextId,
-    node_id: SlotId,
+    /// `None` while reading untracked.
+    node_id: Option<SlotId>,
     known_dependencies: EdgeVec,
     dependencies: SlotIdSet,
+}
+
+/// How far a slot got without looking at its dependencies.
+enum ThreadSafeRefresh {
+    /// Up to date, and whether its value changed.
+    Done(bool),
+    /// These have to be refreshed first.
+    Dependencies(EdgeVec),
+}
+
+/// One slot being refreshed: how far the walk over its dependencies has come.
+struct ThreadSafeRefreshFrame {
+    id: SlotId,
+    dependencies: EdgeVec,
+    next: usize,
+    dependency_changed: bool,
 }
 
 #[derive(Default)]
@@ -395,6 +412,14 @@ fn push_tracking_frame_with_known_dependencies(
     node_id: SlotId,
     known_dependencies: EdgeVec,
 ) -> TrackingGuard {
+    push_tracking_frame(context_id, Some(node_id), known_dependencies)
+}
+
+fn push_tracking_frame(
+    context_id: ThreadSafeContextId,
+    node_id: Option<SlotId>,
+    known_dependencies: EdgeVec,
+) -> TrackingGuard {
     THREAD_SAFE_TRACKING_STACK.with(|stack| {
         stack.borrow_mut().push(ThreadSafeTrackingFrame {
             context_id,
@@ -413,7 +438,7 @@ fn track_dependency(context_id: ThreadSafeContextId, dependency_id: SlotId) -> O
             if frame.context_id == context_id {
                 let newly_tracked = frame.dependencies.insert(dependency_id);
                 if newly_tracked && !frame.known_dependencies.contains(&dependency_id) {
-                    return Some(frame.node_id);
+                    return frame.node_id;
                 }
                 return None;
             }
@@ -2561,27 +2586,38 @@ impl ThreadSafeContext {
     }
 
     fn refresh_slot(&self, id: SlotId) -> bool {
-        if self.slot_recompute_in_flight(id) {
-            return match self.wait_for_slot_recompute(id) {
-                ThreadSafeRecomputeResult::Fresh(changed) => changed,
-                ThreadSafeRecomputeResult::Stale => self.refresh_slot(id),
-            };
+        match self.begin_refresh(id) {
+            ThreadSafeRefresh::Done(changed) => changed,
+            ThreadSafeRefresh::Dependencies(dependencies) => {
+                self.refresh_slot_with_dependencies(id, dependencies)
+            }
         }
+    }
 
-        if self.slot_needs_refresh_without_slot_dependencies(id) {
-            return match self.recompute_slot_now(id) {
-                ThreadSafeRecomputeResult::Fresh(changed) => changed,
-                ThreadSafeRecomputeResult::Stale => self.refresh_slot(id),
+    /// Refresh `id` as far as that goes without looking at its dependencies.
+    fn begin_refresh(&self, id: SlotId) -> ThreadSafeRefresh {
+        loop {
+            let result = if self.slot_recompute_in_flight(id) {
+                self.wait_for_slot_recompute(id)
+            } else if self.slot_needs_refresh_without_slot_dependencies(id) {
+                self.recompute_slot_now(id)
+            } else if self.slot_is_fresh(id) {
+                // As in a read: nothing below a fresh slot can be stale.
+                return ThreadSafeRefresh::Done(false);
+            } else {
+                break;
             };
+            if let ThreadSafeRecomputeResult::Fresh(changed) = result {
+                return ThreadSafeRefresh::Done(changed);
+            }
         }
 
         #[cfg(feature = "instrumentation")]
         let _lock_site = push_thread_safe_lock_site(ThreadSafeLockSite::GetRefresh);
-        let dependencies = {
-            let state = self.read_state();
-            match state.get_node(id) {
-                Some(ThreadSafeNode::Computed(slot)) => slot
-                    .dependencies
+        let state = self.read_state();
+        match state.get_node(id) {
+            Some(ThreadSafeNode::Computed(slot)) => ThreadSafeRefresh::Dependencies(
+                slot.dependencies
                     .iter()
                     .filter(|dependency_id| {
                         matches!(
@@ -2590,21 +2626,65 @@ impl ThreadSafeContext {
                         )
                     })
                     .collect(),
-                _ => return false,
-            }
-        };
-
-        self.refresh_slot_with_dependencies(id, dependencies)
+            ),
+            _ => ThreadSafeRefresh::Done(false),
+        }
     }
 
     fn refresh_slot_with_dependencies(&self, id: SlotId, dependencies: EdgeVec) -> bool {
-        let mut dependency_changed = false;
-        for dependency_id in dependencies.iter().copied() {
-            if self.refresh_slot(dependency_id) {
-                dependency_changed = true;
+        let frame = |id, dependencies| ThreadSafeRefreshFrame {
+            id,
+            dependencies,
+            next: 0,
+            dependency_changed: false,
+        };
+        let mut current = frame(id, dependencies);
+        // The slots whose dependency walk is suspended, outermost first. A chain
+        // of computed slots is as long as the data it was derived from, so the
+        // walk keeps its own stack rather than the thread's.
+        let mut suspended = Vec::new();
+        loop {
+            if let Some(&dependency) = current.dependencies.get(current.next) {
+                current.next += 1;
+                match self.begin_refresh(dependency) {
+                    ThreadSafeRefresh::Done(changed) => current.dependency_changed |= changed,
+                    ThreadSafeRefresh::Dependencies(deeper) => {
+                        suspended.push(std::mem::replace(&mut current, frame(dependency, deeper)));
+                    }
+                }
+                continue;
             }
+            let changed = self.finish_refresh(current.id, current.dependency_changed);
+            let Some(dependent) = suspended.pop() else {
+                return changed;
+            };
+            current = dependent;
+            current.dependency_changed |= changed;
         }
+    }
 
+    /// Whether `id` is a slot whose cached value can be served as it is.
+    pub(crate) fn slot_is_fresh(&self, id: SlotId) -> bool {
+        self.slot_fast_path(id).is_some_and(|fast_path| {
+            !fast_path.needs_refresh() && fast_path.lock_recompute_state().has_value
+        })
+    }
+
+    /// Bring a slot up to date without reading it.
+    pub(crate) fn refresh_untracked(&self, id: SlotId) {
+        self.refresh_slot(id);
+    }
+
+    /// Run `read` so that nothing it reads becomes a dependency of the slot or
+    /// effect that is running.
+    pub(crate) fn untracked<R>(&self, read: impl FnOnce() -> R) -> R {
+        let _tracking = push_tracking_frame(self.context_id(), None, EdgeVec::new());
+        read()
+    }
+
+    /// Recompute `id` if it still has to be, its dependencies being up to date.
+    /// Returns whether its value changed.
+    fn finish_refresh(&self, id: SlotId, dependency_changed: bool) -> bool {
         let needs_recompute = {
             #[cfg(feature = "instrumentation")]
             let _lock_site = push_thread_safe_lock_site(ThreadSafeLockSite::GetRefresh);

@@ -401,6 +401,21 @@ pub(crate) struct ComputedNode {
     pub(crate) verified_at: u64,
 }
 
+impl ComputedNode {
+    /// Whether the cached value can be served as it is.
+    #[inline]
+    fn is_fresh(&self, revision_mode: bool, revision: u64) -> bool {
+        // #lzspecrevisionengine: in revision mode staleness is
+        // `verified_at < revision` rather than the dirty flags.
+        !self.value.is_none()
+            && if revision_mode {
+                self.verified_at == revision
+            } else {
+                !self.dirty && !self.force_recompute
+            }
+    }
+}
+
 pub(crate) struct SourceNode {
     pub(crate) value: AnyValue,
     pub(crate) type_id: TypeTag,
@@ -532,6 +547,15 @@ impl Drop for BatchGuard<'_> {
 struct RefreshGuard<'a> {
     ctx: &'a Context,
     id: SlotId,
+}
+
+/// One slot being refreshed: how far the walk over its dependencies has come.
+struct RefreshFrame<'a> {
+    id: SlotId,
+    dependencies: EdgeVec,
+    next: usize,
+    dependency_changed: bool,
+    _guard: RefreshGuard<'a>,
 }
 
 impl Drop for RefreshGuard<'_> {
@@ -1086,6 +1110,49 @@ impl Context {
     }
 
     fn refresh_slot(&self, id: SlotId) -> bool {
+        let Some(mut frame) = self.begin_refresh(id) else {
+            return false;
+        };
+        // The slots whose dependency walk is suspended, outermost first. A chain
+        // of computed slots is as long as the data it was derived from, so the
+        // walk keeps its own stack rather than the thread's.
+        let mut suspended: Vec<RefreshFrame<'_>> = Vec::new();
+        loop {
+            if let Some(&dependency) = frame.dependencies.get(frame.next) {
+                frame.next += 1;
+                // `None` for a fresh slot and for non-slot ids: neither changed.
+                if let Some(deeper) = self.begin_refresh(dependency) {
+                    suspended.push(std::mem::replace(&mut frame, deeper));
+                }
+                continue;
+            }
+            let changed = self.finish_refresh(frame.id, frame.dependency_changed);
+            let Some(dependent) = suspended.pop() else {
+                return changed;
+            };
+            frame = dependent;
+            frame.dependency_changed |= changed;
+        }
+    }
+
+    /// Whether `id` is a slot whose cached value can be served as it is.
+    pub(crate) fn slot_is_fresh(&self, id: SlotId) -> bool {
+        let inner = self.inner.borrow();
+        match Self::get_node(&inner.nodes, id) {
+            Some(Node::Computed(slot)) => slot.is_fresh(inner.revision_mode, inner.revision),
+            _ => false,
+        }
+    }
+
+    /// Bring a slot up to date without reading it.
+    pub(crate) fn refresh_untracked(&self, id: SlotId) {
+        self.refresh_slot(id);
+    }
+
+    /// Start refreshing `id`, or `None` when there is nothing to do: the slot is
+    /// fresh, or `id` is not a slot.
+    #[inline]
+    fn begin_refresh(&self, id: SlotId) -> Option<RefreshFrame<'_>> {
         // Fast path: clean cache hit. When the slot holds a value and is
         // neither dirty nor force-recompute, no upstream value can have
         // changed since the last compute — invalidation always sets
@@ -1102,47 +1169,39 @@ impl Context {
             let inner = self.inner.borrow();
             match Self::get_node(&inner.nodes, id) {
                 Some(Node::Computed(slot)) => {
-                    if inner.revision_mode {
-                        // #lzspecrevisionengine: staleness = verified_at < revision.
-                        // Clean (verified_at == revision) and has a value → cache hit.
-                        if !slot.value.is_none() && slot.verified_at == inner.revision {
-                            return false;
-                        }
-                    } else if !slot.value.is_none() && !slot.dirty && !slot.force_recompute {
-                        return false;
+                    if slot.is_fresh(inner.revision_mode, inner.revision) {
+                        return None;
                     }
                 }
-                _ => return false,
+                _ => return None,
             }
         }
 
         // Cycle guard: mark this slot in-progress for the duration of the
         // refresh. If the pull-based walk re-enters the same slot (a slot that
         // depends on itself directly or transitively), `enter_refresh` panics
-        // with a diagnostic instead of recursing into a stack overflow.
-        let Some(_cycle_guard) = self.enter_refresh(id) else {
-            return false;
-        };
+        // with a diagnostic instead of walking forever.
+        let guard = self.enter_refresh(id)?;
 
         let dependencies = {
             let inner = self.inner.borrow();
             match Self::get_node(&inner.nodes, id) {
                 Some(Node::Computed(slot)) => slot.dependencies.clone(),
-                _ => return false,
+                _ => return None,
             }
         };
+        Some(RefreshFrame {
+            id,
+            dependencies,
+            next: 0,
+            dependency_changed: false,
+            _guard: guard,
+        })
+    }
 
-        let mut dependency_changed = false;
-        for dep_id in dependencies {
-            // refresh_slot returns false for non-slot ids (its fast path and
-            // every later borrow fall through to `_ => ...`), so the explicit
-            // is_slot_node borrow+lookup is redundant — calling refresh_slot
-            // directly collapses two RefCell borrows per dependency into one.
-            if self.refresh_slot(dep_id) {
-                dependency_changed = true;
-            }
-        }
-
+    /// Recompute `id` if it still has to be, its dependencies being up to date.
+    /// Returns whether its value changed.
+    fn finish_refresh(&self, id: SlotId, dependency_changed: bool) -> bool {
         let needs_recompute = {
             let inner = self.inner.borrow();
             let slot = match Self::get_node(&inner.nodes, id) {

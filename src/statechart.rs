@@ -174,8 +174,15 @@ impl ChartDef {
         }
         let root = root.ok_or_else(|| "chart has no root (parent-less state)".to_string())?;
 
-        let mut depth: HashMap<String, usize> = HashMap::new();
-        compute_depth(&states, &root, 0, &mut depth);
+        let mut in_order: Vec<&String> = states.keys().collect();
+        in_order.sort_by_key(|id| (order.get(*id).copied().unwrap_or(usize::MAX), *id));
+        let depth = compute_depth(&children, &root);
+        // Every parent is declared and only the root has none, so a state that
+        // does not hang off the root sits on, or below, a cycle of parents.
+        if let Some(id) = in_order.iter().find(|id| !depth.contains_key(**id)) {
+            return Err(format!("state {id}: its `parent` chain is a cycle"));
+        }
+        reject_entry_cycle(&states, &children, &in_order)?;
 
         Ok(ChartDef {
             states,
@@ -216,6 +223,33 @@ impl ChartDef {
 
     fn is_proper_descendant(&self, desc: &str, anc: &str) -> bool {
         desc != anc && self.ancestors_inclusive(desc).iter().any(|x| x == anc)
+    }
+
+    /// The states of `config` strictly below `anc`.
+    ///
+    /// Remembers the answer for every state it passes, so a deep configuration
+    /// is not walked to the root once per state.
+    fn active_below(&self, config: &BTreeSet<String>, anc: &str) -> BTreeSet<String> {
+        let mut within: HashMap<&str, bool> = HashMap::from([(anc, true)]);
+        let mut path = Vec::new();
+        let mut out = BTreeSet::new();
+        for id in config {
+            let mut current = Some(id.as_str());
+            let mut answer = false;
+            while let Some(state) = current {
+                if let Some(known) = within.get(state) {
+                    answer = *known;
+                    break;
+                }
+                path.push(state);
+                current = self.states.get(state).and_then(|s| s.parent.as_deref());
+            }
+            within.extend(path.drain(..).map(|state| (state, answer)));
+            if answer && id != anc {
+                out.insert(id.clone());
+            }
+        }
+        out
     }
 
     fn depth(&self, id: &str) -> usize {
@@ -421,21 +455,67 @@ fn parse_transition(raw: &serde_json::Value) -> Result<Transition, String> {
     }
 }
 
-fn compute_depth(
-    states: &HashMap<String, StateDef>,
-    id: &str,
-    current: usize,
-    out: &mut HashMap<String, usize>,
-) {
-    out.insert(id.to_string(), current);
-    let next: Vec<String> = states
-        .iter()
-        .filter(|(_, d)| d.parent.as_deref() == Some(id))
-        .map(|(k, _)| k.clone())
-        .collect();
-    for child in next {
-        compute_depth(states, &child, current + 1, out);
+/// Every state's distance from `root`, following the parent→children lists.
+/// States that do not hang off `root` are left out.
+fn compute_depth(children: &HashMap<String, Vec<String>>, root: &str) -> HashMap<String, usize> {
+    let mut depth = HashMap::new();
+    let mut pending = vec![(root, 0)];
+    while let Some((id, at)) = pending.pop() {
+        depth.insert(id.to_string(), at);
+        for child in children.get(id).into_iter().flatten() {
+            pending.push((child, at + 1));
+        }
     }
+    depth
+}
+
+/// Refuse a chart in which entering a state would lead back to that state.
+///
+/// Entering a compound state enters its `initial`, and entering a parallel state
+/// enters its regions. An `initial` may name any declared state, so that descent
+/// need not end by itself.
+fn reject_entry_cycle(
+    states: &HashMap<String, StateDef>,
+    children: &HashMap<String, Vec<String>>,
+    in_order: &[&String],
+) -> Result<(), String> {
+    let entered = |id: &str| -> &[String] {
+        let def = &states[id];
+        match def.kind {
+            Kind::Compound => def.initial.as_slice(),
+            Kind::Parallel => children.get(id).map_or(&[], Vec::as_slice),
+            Kind::Atomic | Kind::Final | Kind::History(_) => &[],
+        }
+    };
+    // `true` while the state is on the path being followed.
+    let mut open: HashMap<&str, bool> = HashMap::new();
+    for start in in_order {
+        if open.contains_key(start.as_str()) {
+            continue;
+        }
+        open.insert(start, true);
+        let mut path = vec![(start.as_str(), entered(start).iter())];
+        while let Some((id, rest)) = path.last_mut() {
+            let Some(next) = rest.next() else {
+                open.insert(id, false);
+                path.pop();
+                continue;
+            };
+            match open.get(next.as_str()) {
+                Some(true) => {
+                    return Err(format!(
+                        "state {next}: entering it through `initial` leads back to itself"
+                    ));
+                }
+                Some(false) => {}
+                None => {
+                    open.insert(next, true);
+                    path.push((next, entered(next).iter()));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -987,11 +1067,7 @@ fn engine_compute_exit_enter(
     };
 
     // Exit set: active proper-descendants of the lca.
-    let exit_set: BTreeSet<String> = config
-        .iter()
-        .filter(|s| def.is_proper_descendant(s, &lca))
-        .cloned()
-        .collect();
+    let exit_set = def.active_below(config, &lca);
 
     // Enter set.
     let mut enter: BTreeSet<String> = BTreeSet::new();
@@ -1065,18 +1141,17 @@ fn enter_subtree(
     enter: &mut BTreeSet<String>,
     actions: &mut Vec<String>,
 ) {
-    enter.insert(state.to_string());
-    collect_entry(def, state, actions);
-    match def.kind(state) {
-        Kind::Atomic | Kind::Final | Kind::History(_) => {}
-        Kind::Compound => {
-            if let Some(init) = def.states[state].initial.as_deref() {
-                enter_subtree(def, init, enter, actions);
-            }
-        }
-        Kind::Parallel => {
-            for region in def.children.get(state).cloned().unwrap_or_default() {
-                enter_subtree(def, &region, enter, actions);
+    // States still to enter, next one last: a chart nests as deep as its document.
+    let mut pending = vec![state];
+    while let Some(state) = pending.pop() {
+        enter.insert(state.to_string());
+        collect_entry(def, state, actions);
+        match def.kind(state) {
+            Kind::Atomic | Kind::Final | Kind::History(_) => {}
+            Kind::Compound => pending.extend(def.states[state].initial.as_deref()),
+            Kind::Parallel => {
+                let regions = def.children.get(state).into_iter().flatten();
+                pending.extend(regions.rev().map(String::as_str));
             }
         }
     }
@@ -1130,11 +1205,7 @@ fn record_region(
         }
         HistoryKind::Deep => {
             // Record every active state strictly below `region`.
-            let set: BTreeSet<String> = config
-                .iter()
-                .filter(|s| def.is_proper_descendant(s, region))
-                .cloned()
-                .collect();
+            let set = def.active_below(config, region);
             history.insert(hist_child, Recording::Deep(set));
         }
     }
@@ -1423,5 +1494,149 @@ mod builder_variant_tests {
         let empty = HashMap::new();
         assert!(chart.send(&ctx, "drop", &empty));
         assert!(chart.matches(&ctx, "down"));
+    }
+
+    /// A small deterministic generator (xorshift), so a failure repeats.
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    fn nested(depth: usize) -> ChartBuilder {
+        let id = |i: usize| format!("s{i}");
+        let mut chart = ChartBuilder::new();
+        for i in 0..depth {
+            let state = if i + 1 < depth {
+                StateBuilder::compound(id(i), id(i + 1))
+            } else {
+                StateBuilder::atomic(id(i)).on("up", id(1))
+            };
+            let state = if i == 0 {
+                state.on("reset", id(1))
+            } else {
+                state.parent(id(i - 1))
+            };
+            chart = chart.state(state.entry(format!("+{i}")).exit(format!("-{i}")));
+        }
+        chart
+    }
+
+    #[test]
+    fn states_may_nest_deeper_than_the_stack() {
+        const N: usize = 50_000;
+        let ctx = Context::new();
+        let chart = StateChart::new(&ctx, nested(N).build().unwrap());
+        assert_eq!(chart.active_leaves(&ctx), vec![format!("s{}", N - 1)]);
+        assert_eq!(chart.configuration(&ctx).len(), N);
+        for event in ["up", "reset"] {
+            assert!(chart.send(&ctx, event, &HashMap::new()));
+            assert_eq!(chart.configuration(&ctx).len(), N);
+        }
+        let actions = chart.last_actions();
+        assert!(actions.iter().rev().take(3).eq([
+            &format!("+{}", N - 1),
+            &format!("+{}", N - 2),
+            &format!("+{}", N - 3)
+        ]));
+    }
+
+    #[test]
+    fn a_cycle_of_parents_or_of_initials_is_refused() {
+        let error = |states: Vec<StateBuilder>| {
+            let chart = states
+                .into_iter()
+                .fold(ChartBuilder::new(), ChartBuilder::state);
+            chart.build().expect_err("this chart must be refused")
+        };
+        let parents = error(vec![
+            StateBuilder::atomic("r"),
+            StateBuilder::atomic("a").parent("b"),
+            StateBuilder::atomic("b").parent("a"),
+        ]);
+        assert!(
+            parents.contains("`parent`") && parents.contains("cycle"),
+            "{parents}"
+        );
+        let own_parent = error(vec![
+            StateBuilder::atomic("r"),
+            StateBuilder::atomic("a").parent("a"),
+        ]);
+        assert!(own_parent.contains("cycle"), "{own_parent}");
+        let initials = error(vec![
+            StateBuilder::compound("r", "a"),
+            StateBuilder::compound("a", "r").parent("r"),
+        ]);
+        assert!(initials.contains("`initial`"), "{initials}");
+        let own_initial = error(vec![StateBuilder::compound("r", "r")]);
+        assert!(own_initial.contains("`initial`"), "{own_initial}");
+        // Through a region of a parallel state, not through `initial` alone.
+        let regions = error(vec![
+            StateBuilder::parallel("r"),
+            StateBuilder::compound("a", "r").parent("r"),
+        ]);
+        assert!(regions.contains("`initial`"), "{regions}");
+    }
+
+    fn enter_recursive(def: &ChartDef, state: &str, out: &mut Vec<String>) {
+        out.extend(def.states[state].entry.iter().cloned());
+        match def.kind(state) {
+            Kind::Compound => {
+                enter_recursive(def, def.states[state].initial.as_deref().unwrap(), out);
+            }
+            Kind::Parallel => {
+                for region in def.children.get(state).into_iter().flatten() {
+                    enter_recursive(def, region, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn walks_agree_with_their_recursive_versions() {
+        let mut rng = Rng(0xfeed_face_1234_5677);
+        for _ in 0..200 {
+            let n = 1 + rng.below(25);
+            let parents: Vec<usize> = (0..n).map(|i| rng.below(i.max(1))).collect();
+            let mut chart = ChartBuilder::new();
+            for i in 0..n {
+                let id = format!("s{i}");
+                let kids: Vec<usize> = (i + 1..n).filter(|k| parents[*k] == i).collect();
+                let state = if kids.is_empty() {
+                    StateBuilder::atomic(&id)
+                } else if rng.below(2) == 0 {
+                    StateBuilder::parallel(&id)
+                } else {
+                    StateBuilder::compound(&id, format!("s{}", kids[rng.below(kids.len())]))
+                };
+                let state = state.entry(&id);
+                chart = chart.state(if i == 0 {
+                    state
+                } else {
+                    state.parent(format!("s{}", parents[i]))
+                });
+            }
+            let def = chart.build().unwrap();
+            let mut expected = Vec::new();
+            enter_recursive(&def, &def.root, &mut expected);
+            let mut config = BTreeSet::new();
+            let mut actions = Vec::new();
+            enter_subtree(&def, &def.root, &mut config, &mut actions);
+            assert_eq!(actions, expected);
+            for id in def.states.keys() {
+                assert_eq!(def.depth(id), def.ancestors_inclusive(id).len() - 1);
+                let below: BTreeSet<String> = config
+                    .iter()
+                    .filter(|s| def.is_proper_descendant(s, id))
+                    .cloned()
+                    .collect();
+                assert_eq!(def.active_below(&config, id), below);
+            }
+        }
     }
 }

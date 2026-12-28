@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::{Source, ThreadSafeContext, ThreadSafeSourceMap};
 
@@ -22,6 +22,28 @@ struct ThreadSafeSourceTreeNode<Id, V> {
     value: Source<V>,
     order: ThreadSafeSourceMap<Id, ()>,
     nodes: Mutex<HashMap<Id, ThreadSafeSourceTree<Id, V>>>,
+}
+
+// Dropping the last handle to a node drops its children with it. Done by the
+// compiler that nests one call per level, and a document can be deeper than the
+// thread's stack; so detach the children first and drop the nodes one by one.
+impl<Id, V> Drop for ThreadSafeSourceTreeNode<Id, V> {
+    fn drop(&mut self) {
+        let mut pending: Vec<ThreadSafeSourceTree<Id, V>> = Vec::new();
+        pending.extend(self.take_children());
+        while let Some(child) = pending.pop() {
+            if let Some(mut node) = Arc::into_inner(child.inner) {
+                pending.extend(node.take_children());
+            }
+        }
+    }
+}
+
+impl<Id, V> ThreadSafeSourceTreeNode<Id, V> {
+    fn take_children(&mut self) -> impl Iterator<Item = ThreadSafeSourceTree<Id, V>> {
+        let nodes = self.nodes.get_mut().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(nodes).into_values()
+    }
 }
 
 impl<Id, V> Clone for ThreadSafeSourceTree<Id, V> {
@@ -224,5 +246,20 @@ mod tests {
         assert_eq!(ctx.get(&observed_a.0), 1);
         assert_eq!(observed_a.1.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(root.child(&"a").unwrap().value(), a.value());
+    }
+
+    #[test]
+    fn dropping_a_deep_tree_does_not_nest() {
+        let ctx = ThreadSafeContext::new();
+        let root = ThreadSafeSourceTree::leaf(&ctx, 0usize, 0u8);
+        let mut leaf = root.clone();
+        for id in 1..100_000 {
+            leaf = leaf.insert_child(&ctx, id, 0);
+        }
+        // Whichever thread lets go last takes the tree down.
+        std::thread::scope(|scope| {
+            scope.spawn(move || drop(root));
+        });
+        assert_eq!(leaf.child_ids(&ctx), Vec::<usize>::new());
     }
 }

@@ -76,6 +76,28 @@ struct SourceTreeNode<Id, V> {
     nodes: RefCell<HashMap<Id, SourceTree<Id, V>>>,
 }
 
+// Dropping the last handle to a node drops its children with it. Done by the
+// compiler that nests one call per level, and a document can be deeper than the
+// thread's stack; so detach the children first and drop the nodes one by one.
+impl<Id, V> Drop for SourceTreeNode<Id, V> {
+    fn drop(&mut self) {
+        let mut pending: Vec<SourceTree<Id, V>> = Vec::new();
+        pending.extend(self.take_children());
+        while let Some(child) = pending.pop() {
+            if let Some(mut node) = Rc::into_inner(child.inner) {
+                pending.extend(node.take_children());
+            }
+        }
+    }
+}
+
+impl<Id, V> SourceTreeNode<Id, V> {
+    fn take_children(&mut self) -> impl Iterator<Item = SourceTree<Id, V>> {
+        let nodes = self.nodes.get_mut();
+        std::mem::take(nodes).into_values()
+    }
+}
+
 impl<Id, V> Clone for SourceTree<Id, V> {
     fn clone(&self) -> Self {
         Self {
@@ -381,5 +403,25 @@ mod tests {
 
         assert_eq!(root.resolve_path(&["a", "b", "c"]).unwrap().get(&ctx), "c");
         assert!(root.resolve_path(&["a", "x"]).is_none());
+    }
+
+    #[test]
+    fn dropping_a_deep_tree_does_not_nest() {
+        let ctx = Context::new();
+        let root = SourceTree::leaf(&ctx, 0usize, 0u8);
+        let mut leaf = root.clone();
+        let mut shared = None;
+        for id in 1..100_000 {
+            leaf = leaf.insert_child(&ctx, id, 0);
+            if id == 50_000 {
+                shared = Some(leaf.clone());
+            }
+        }
+        drop(leaf);
+        drop(root);
+        // A handle keeps the subtree under it.
+        let shared = shared.unwrap();
+        assert_eq!(shared.child_ids(&ctx), vec![50_001]);
+        assert!(shared.child(&50_001).unwrap().child(&50_002).is_some());
     }
 }

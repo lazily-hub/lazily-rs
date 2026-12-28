@@ -6,8 +6,8 @@
 //! their effect trees on dispatch. The conformance trace records `set` and
 //! `send` only.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use serde_json::{Map, Value, json};
 
@@ -30,6 +30,42 @@ enum ViewValue {
     Str(String),
 }
 
+type Signals = BTreeMap<String, Source<ViewValue>>;
+
+/// One step of an expression. The steps run in order over a stack of values.
+enum Step {
+    Push(ViewValue),
+    Ref(String),
+    Event,
+    Not,
+    Len,
+    Trim,
+    Eq,
+    /// Append the top value to the text below it.
+    Append,
+    /// Add the top value to the integer below it.
+    Add,
+    /// Take the condition off the stack; go on at this step if it is false.
+    Unless(usize),
+    Goto(usize),
+}
+
+/// A validated expression, flat: running, copying, and dropping it do not depend
+/// on how deep the document nested it.
+type Program = Vec<Step>;
+
+/// What an effect does, `batch` already spelled out in order.
+enum Action {
+    Set {
+        signal: String,
+        value: Program,
+    },
+    Send {
+        event: String,
+        payload: Option<Program>,
+    },
+}
+
 struct NodeRec {
     role: String,
     children: Vec<String>,
@@ -38,15 +74,14 @@ struct NodeRec {
 
 /// An installed view document.
 pub struct View {
-    signals: BTreeMap<String, Source<ViewValue>>,
+    signals: Rc<Signals>,
     exprs: BTreeMap<String, Computed<ViewValue>>,
     nodes: BTreeMap<String, NodeRec>,
     root: String,
-    effects: BTreeMap<String, BTreeMap<String, Value>>,
+    effects: BTreeMap<String, BTreeMap<String, Vec<Action>>>,
     chart: Option<StateChart>,
     /// Subscription effect. Dropping the handle does not dispose the node.
     host: Effect,
-    payload: RefCell<Option<ViewValue>>,
 }
 
 impl View {
@@ -98,7 +133,7 @@ impl View {
         }
         let mut nodes = BTreeMap::new();
         let mut effects = BTreeMap::new();
-        let mut expr_docs: Vec<(String, Value)> = Vec::new();
+        let mut expr_docs: Vec<(String, Program)> = Vec::new();
         for (nid, raw) in nodes_obj {
             if nid.is_empty() {
                 return Err("node id must be a non-empty string".into());
@@ -153,8 +188,10 @@ impl View {
                 allow(map, EVENTS, &format!("node `{nid}` effects"))?;
                 let mut stored = BTreeMap::new();
                 for (event, effect) in map {
-                    validate_effect(effect, &signal_ids, has_chart)?;
-                    stored.insert(event.clone(), effect.clone());
+                    stored.insert(
+                        event.clone(),
+                        compile_effect(effect, &signal_ids, has_chart)?,
+                    );
                 }
                 if !stored.is_empty() {
                     effects.insert(nid.clone(), stored);
@@ -178,16 +215,16 @@ impl View {
         for (sid, initial) in initials {
             signals.insert(sid, ctx.source(initial));
         }
+        let signals = Rc::new(signals);
         for (key, expr) in &expr_docs {
-            eval_expr(&signals, None, expr, ctx).map_err(|e| format!("{key}: {e}"))?;
+            run(expr, &signals, None, ctx).map_err(|e| format!("{key}: {e}"))?;
         }
         let mut exprs = BTreeMap::new();
         for (key, expr) in expr_docs {
-            let captured = signals.clone();
+            let captured = Rc::clone(&signals);
             let label = key.clone();
             let handle = ctx.computed(move |compute| {
-                eval_expr(&captured, None, &expr, compute)
-                    .unwrap_or_else(|e| panic!("{label}: {e}"))
+                run(&expr, &captured, None, compute).unwrap_or_else(|e| panic!("{label}: {e}"))
             });
             exprs.insert(key, handle);
         }
@@ -202,7 +239,6 @@ impl View {
             effects,
             chart,
             host,
-            payload: RefCell::new(None),
         })
     }
 
@@ -214,7 +250,7 @@ impl View {
     /// Current signal values, keyed by signal id.
     pub fn signals_json(&self, ctx: &Context) -> Value {
         let mut map = Map::new();
-        for (id, source) in &self.signals {
+        for (id, source) in self.signals.iter() {
             map.insert(id.clone(), to_json(&source.get(ctx)));
         }
         Value::Object(map)
@@ -232,7 +268,18 @@ impl View {
     /// Abstract layout in preorder from the root.
     pub fn layout_json(&self) -> Value {
         let mut out = Vec::new();
-        walk_layout(&self.root, &self.nodes, &mut out);
+        // Nodes still to list, next one last.
+        let mut pending = vec![&self.root];
+        while let Some(id) = pending.pop() {
+            let node = &self.nodes[id];
+            out.push(json!({
+                "id": id,
+                "role": node.role,
+                "children": node.children,
+                "flow": node.flow,
+            }));
+            pending.extend(node.children.iter().rev());
+        }
         Value::Array(out)
     }
 
@@ -267,93 +314,49 @@ impl View {
             return Ok(Value::Array(Vec::new()));
         };
         let payload = json_literal(value)?;
-        *self.payload.borrow_mut() = Some(payload);
         let mut trace = Vec::new();
-        let result = self.exec(ctx, effect, &mut trace);
-        *self.payload.borrow_mut() = None;
-        result?;
+        for action in effect {
+            trace.push(self.perform(ctx, action, &payload)?);
+        }
         Ok(Value::Array(trace))
     }
 
-    fn exec(&self, ctx: &Context, effect: &Value, trace: &mut Vec<Value>) -> Result<(), String> {
-        let obj = effect
-            .as_object()
-            .ok_or_else(|| "effect must be an object".to_string())?;
-        let op = obj
-            .get("op")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "effect missing op".to_string())?;
-        let args = obj
-            .get("args")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "effect missing args".to_string())?;
-        match op {
-            "set" => {
-                if args.len() != 2 {
-                    return Err("set takes a signal id and a value".into());
-                }
-                let id = args[0]
-                    .as_str()
-                    .ok_or_else(|| "set signal id must be a string".to_string())?;
-                let source = self
-                    .signals
-                    .get(id)
-                    .ok_or_else(|| format!("unknown signal `{id}`"))?;
-                let value = self.eval_arg(ctx, &args[1])?;
-                source.set(ctx, value.clone());
-                trace.push(json!({
-                    "op": "set",
-                    "signal": id,
-                    "value": to_json(&value),
-                }));
-                Ok(())
+    /// Carry out one action and return its trace record.
+    fn perform(
+        &self,
+        ctx: &Context,
+        action: &Action,
+        payload: &ViewValue,
+    ) -> Result<Value, String> {
+        match action {
+            Action::Set { signal, value } => {
+                let value = run(value, &self.signals, Some(payload), ctx)?;
+                let record = json!({"op": "set", "signal": signal, "value": to_json(&value)});
+                source(&self.signals, signal)?.set(ctx, value);
+                Ok(record)
             }
-            "send" => {
-                if args.len() != 1 && args.len() != 2 {
-                    return Err("send takes an event name and an optional payload".into());
-                }
-                let name = args[0]
-                    .as_str()
-                    .ok_or_else(|| "send event must be a string".to_string())?;
+            Action::Send {
+                event,
+                payload: sent,
+            } => {
                 let chart = self
                     .chart
                     .as_ref()
                     .ok_or_else(|| "send requires a chart".to_string())?;
-                let mut record = json!({"op": "send", "event": name});
-                if args.len() == 2 {
-                    record["payload"] = to_json(&self.eval_arg(ctx, &args[1])?);
+                let mut record = json!({"op": "send", "event": event});
+                if let Some(sent) = sent {
+                    record["payload"] = to_json(&run(sent, &self.signals, Some(payload), ctx)?);
                 }
-                let guards = HashMap::new();
-                let _accepted = chart.send(ctx, name, &guards);
-                trace.push(record);
-                Ok(())
+                let _accepted = chart.send(ctx, event, &HashMap::new());
+                Ok(record)
             }
-            "batch" => {
-                if args.is_empty() {
-                    return Err("batch takes one or more effects".into());
-                }
-                for nested in args {
-                    self.exec(ctx, nested, trace)?;
-                }
-                Ok(())
-            }
-            other => Err(format!("unknown effect op `{other}`")),
-        }
-    }
-
-    fn eval_arg(&self, ctx: &Context, value: &Value) -> Result<ViewValue, String> {
-        if value.is_object() {
-            let payload = self.payload.borrow().clone();
-            eval_expr(&self.signals, payload.as_ref(), value, ctx)
-        } else {
-            json_literal(value)
         }
     }
 }
 
 fn subscribe(
     ctx: &Context,
-    signals: &BTreeMap<String, Source<ViewValue>>,
+    signals: &Signals,
     exprs: &BTreeMap<String, Computed<ViewValue>>,
 ) -> Effect {
     if !exprs.is_empty() {
@@ -375,50 +378,33 @@ fn subscribe(
     }
 }
 
-fn walk_layout(id: &str, nodes: &BTreeMap<String, NodeRec>, out: &mut Vec<Value>) {
-    let node = &nodes[id];
-    out.push(json!({
-        "id": id,
-        "role": node.role,
-        "children": node.children,
-        "flow": node.flow,
-    }));
-    for child in &node.children {
-        walk_layout(child, nodes, out);
-    }
-}
-
 fn check_tree(root: &str, nodes: &BTreeMap<String, NodeRec>) -> Result<(), String> {
-    let mut stack = HashSet::new();
+    // The path from the root to the node being checked, each with the children
+    // it still has to check.
+    let mut path = vec![(root, nodes[root].children.iter())];
+    let mut open = HashSet::from([root]);
     let mut done = HashSet::new();
-    walk_tree(root, nodes, &mut stack, &mut done)?;
+    while let Some((id, rest)) = path.last_mut() {
+        let Some(child) = rest.next() else {
+            open.remove(id);
+            done.insert(*id);
+            path.pop();
+            continue;
+        };
+        let Some(node) = nodes.get(child) else {
+            return Err(format!("children name unknown node `{child}`"));
+        };
+        if done.contains(child.as_str()) {
+            return Err(format!("node `{child}` has more than one parent"));
+        }
+        if !open.insert(child) {
+            return Err(format!("children cycle at `{child}`"));
+        }
+        path.push((child, node.children.iter()));
+    }
     if done.len() != nodes.len() {
         return Err("a node is not reachable from root".into());
     }
-    Ok(())
-}
-
-fn walk_tree(
-    id: &str,
-    nodes: &BTreeMap<String, NodeRec>,
-    stack: &mut HashSet<String>,
-    done: &mut HashSet<String>,
-) -> Result<(), String> {
-    if stack.contains(id) {
-        return Err(format!("children cycle at `{id}`"));
-    }
-    if done.contains(id) {
-        return Err(format!("node `{id}` has more than one parent"));
-    }
-    stack.insert(id.to_string());
-    for child in &nodes[id].children {
-        if !nodes.contains_key(child) {
-            return Err(format!("children name unknown node `{child}`"));
-        }
-        walk_tree(child, nodes, stack, done)?;
-    }
-    stack.remove(id);
-    done.insert(id.to_string());
     Ok(())
 }
 
@@ -481,13 +467,12 @@ fn parse_layout(nid: &str, value: &Value) -> Result<Option<String>, String> {
     Ok(flow)
 }
 
-fn standing_expr(value: &Value, signals: &BTreeSet<String>) -> Result<Value, String> {
+fn standing_expr(value: &Value, signals: &BTreeSet<String>) -> Result<Program, String> {
     if let Some(text) = value.as_str() {
-        return Ok(json!({"op": "lit", "args": [text]}));
+        return Ok(vec![Step::Push(ViewValue::Str(text.to_string()))]);
     }
     if value.is_object() {
-        validate_expr(value, signals, false)?;
-        return Ok(value.clone());
+        return compile_arg(value, signals, false);
     }
     Err("text must be a string or an expression".into())
 }
@@ -496,338 +481,320 @@ fn standing_bool_or_expr(
     field: &str,
     value: &Value,
     signals: &BTreeSet<String>,
-) -> Result<Value, String> {
+) -> Result<Program, String> {
     if let Value::Bool(flag) = value {
-        return Ok(json!({"op": "lit", "args": [flag]}));
+        return Ok(vec![Step::Push(ViewValue::Bool(*flag))]);
     }
     if value.is_object() {
-        validate_expr(value, signals, false)?;
-        return Ok(value.clone());
+        return compile_arg(value, signals, false);
     }
     Err(format!("{field} must be a boolean or an expression"))
 }
 
-fn validate_expr(expr: &Value, signals: &BTreeSet<String>, in_effect: bool) -> Result<(), String> {
-    let obj = expr
-        .as_object()
-        .ok_or_else(|| "expression must be an object".to_string())?;
-    allow(obj, &["op", "args"], "expression")?;
-    let op = req_str(obj, "op", "expression")?;
-    if !EXPR_OPS.contains(&op) {
-        return Err(format!("unknown expression op `{op}`"));
-    }
-    let args = req(obj, "args", "expression")?
-        .as_array()
-        .ok_or_else(|| "expression args must be an array".to_string())?;
-    match op {
-        "lit" => {
-            if args.len() != 1 {
-                return Err("lit takes one literal".into());
-            }
-            json_literal(&args[0])?;
-        }
-        "ref" => {
-            if args.len() != 1 {
-                return Err("ref takes one signal id".into());
-            }
-            let id = args[0]
-                .as_str()
-                .ok_or_else(|| "ref argument must be a string".to_string())?;
-            if !signals.contains(id) {
-                return Err(format!("unknown signal `{id}`"));
-            }
-        }
-        "call" => validate_call(args, signals, in_effect)?,
-        "if" => {
-            if args.len() != 3 {
-                return Err("if takes three arguments".into());
-            }
-            for arg in args {
-                validate_arg(arg, signals, in_effect)?;
-            }
-        }
-        "eq" => {
-            if args.len() != 2 {
-                return Err("eq takes two arguments".into());
-            }
-            for arg in args {
-                validate_arg(arg, signals, in_effect)?;
-            }
-        }
-        "concat" => {
-            for arg in args {
-                validate_arg(arg, signals, in_effect)?;
-            }
-        }
-        "trim" => {
-            if args.len() != 1 {
-                return Err("trim takes one value".into());
-            }
-            validate_arg(&args[0], signals, in_effect)?;
-        }
-        _ => unreachable!(),
-    }
-    Ok(())
-}
-
-fn validate_call(
-    args: &[Value],
+/// Validate an argument, an expression object or a literal, and flatten it.
+fn compile_arg(
+    value: &Value,
     signals: &BTreeSet<String>,
     in_effect: bool,
-) -> Result<(), String> {
-    if args.is_empty() {
-        return Err("call takes a name".into());
+) -> Result<Program, String> {
+    enum Task<'a> {
+        Arg(&'a Value),
+        Emit(Step),
+        /// The condition of an `if` is done, and then its first branch.
+        Then,
+        Else,
+        EndIf,
     }
-    let name = args[0]
-        .as_str()
-        .ok_or_else(|| "call name must be a string".to_string())?;
-    if !CALLS.contains(&name) {
-        return Err(format!("unknown call `{name}`"));
+    /// Every argument, followed by the step that folds it into the result.
+    fn fold<'a>(tasks: &mut Vec<Task<'a>>, args: &'a [Value], step: fn() -> Step) {
+        for arg in args.iter().rev() {
+            tasks.push(Task::Emit(step()));
+            tasks.push(Task::Arg(arg));
+        }
     }
-    let rest = &args[1..];
-    match name {
-        "event" => {
-            if !rest.is_empty() {
-                return Err("event takes no arguments".into());
+    let mut program = Program::new();
+    // Steps waiting for the position to continue at.
+    let mut open: Vec<usize> = Vec::new();
+    // What is left to do, next one last.
+    let mut tasks = vec![Task::Arg(value)];
+    while let Some(task) = tasks.pop() {
+        let value = match task {
+            Task::Arg(value) => value,
+            Task::Emit(step) => {
+                program.push(step);
+                continue;
             }
-            if !in_effect {
-                return Err("event is illegal outside an effect".into());
+            Task::Then => {
+                open.push(program.len());
+                program.push(Step::Unless(0));
+                continue;
             }
+            Task::Else => {
+                let unless = open.pop().expect("opened by Then");
+                open.push(program.len());
+                program.push(Step::Goto(0));
+                program[unless] = Step::Unless(program.len());
+                continue;
+            }
+            Task::EndIf => {
+                let goto = open.pop().expect("opened by Else");
+                program[goto] = Step::Goto(program.len());
+                continue;
+            }
+        };
+        let Some(obj) = value.as_object() else {
+            program.push(Step::Push(json_literal(value)?));
+            continue;
+        };
+        allow(obj, &["op", "args"], "expression")?;
+        let op = req_str(obj, "op", "expression")?;
+        if !EXPR_OPS.contains(&op) {
+            return Err(format!("unknown expression op `{op}`"));
         }
-        "not" => {
-            if rest.len() != 1 {
-                return Err("not takes one boolean".into());
+        let args = req(obj, "args", "expression")?
+            .as_array()
+            .ok_or_else(|| "expression args must be an array".to_string())?;
+        match op {
+            "lit" => {
+                if args.len() != 1 {
+                    return Err("lit takes one literal".into());
+                }
+                program.push(Step::Push(json_literal(&args[0])?));
             }
-            validate_arg(&rest[0], signals, in_effect)?;
+            "ref" => {
+                if args.len() != 1 {
+                    return Err("ref takes one signal id".into());
+                }
+                let id = args[0]
+                    .as_str()
+                    .ok_or_else(|| "ref argument must be a string".to_string())?;
+                if !signals.contains(id) {
+                    return Err(format!("unknown signal `{id}`"));
+                }
+                program.push(Step::Ref(id.to_string()));
+            }
+            "call" => {
+                let Some((name, rest)) = args.split_first() else {
+                    return Err("call takes a name".into());
+                };
+                let name = name
+                    .as_str()
+                    .ok_or_else(|| "call name must be a string".to_string())?;
+                if !CALLS.contains(&name) {
+                    return Err(format!("unknown call `{name}`"));
+                }
+                match name {
+                    "event" => {
+                        if !rest.is_empty() {
+                            return Err("event takes no arguments".into());
+                        }
+                        if !in_effect {
+                            return Err("event is illegal outside an effect".into());
+                        }
+                        program.push(Step::Event);
+                    }
+                    "not" => {
+                        if rest.len() != 1 {
+                            return Err("not takes one boolean".into());
+                        }
+                        fold(&mut tasks, rest, || Step::Not);
+                    }
+                    "add" => {
+                        if rest.len() < 2 {
+                            return Err("add takes two or more integers".into());
+                        }
+                        program.push(Step::Push(ViewValue::Int(0)));
+                        fold(&mut tasks, rest, || Step::Add);
+                    }
+                    "len" => {
+                        if rest.len() != 1 {
+                            return Err("len takes one string".into());
+                        }
+                        fold(&mut tasks, rest, || Step::Len);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            "if" => {
+                let [condition, yes, no] = args.as_slice() else {
+                    return Err("if takes three arguments".into());
+                };
+                tasks.extend([
+                    Task::EndIf,
+                    Task::Arg(no),
+                    Task::Else,
+                    Task::Arg(yes),
+                    Task::Then,
+                    Task::Arg(condition),
+                ]);
+            }
+            "eq" => {
+                let [left, right] = args.as_slice() else {
+                    return Err("eq takes two arguments".into());
+                };
+                tasks.extend([Task::Emit(Step::Eq), Task::Arg(right), Task::Arg(left)]);
+            }
+            "concat" => {
+                program.push(Step::Push(ViewValue::Str(String::new())));
+                fold(&mut tasks, args, || Step::Append);
+            }
+            "trim" => {
+                if args.len() != 1 {
+                    return Err("trim takes one value".into());
+                }
+                fold(&mut tasks, args, || Step::Trim);
+            }
+            _ => unreachable!(),
         }
-        "add" => {
-            if rest.len() < 2 {
-                return Err("add takes two or more integers".into());
-            }
-            for arg in rest {
-                validate_arg(arg, signals, in_effect)?;
-            }
-        }
-        "len" => {
-            if rest.len() != 1 {
-                return Err("len takes one string".into());
-            }
-            validate_arg(&rest[0], signals, in_effect)?;
-        }
-        _ => unreachable!(),
     }
-    Ok(())
+    Ok(program)
 }
 
-fn validate_arg(value: &Value, signals: &BTreeSet<String>, in_effect: bool) -> Result<(), String> {
-    if value.is_object() {
-        validate_expr(value, signals, in_effect)
-    } else {
-        json_literal(value).map(|_| ())
-    }
-}
-
-fn validate_effect(
+/// Validate an effect and spell out what it does, in order.
+fn compile_effect(
     effect: &Value,
     signals: &BTreeSet<String>,
     has_chart: bool,
-) -> Result<(), String> {
-    let obj = effect
-        .as_object()
-        .ok_or_else(|| "effect must be an object".to_string())?;
-    allow(obj, &["op", "args"], "effect")?;
-    let op = req_str(obj, "op", "effect")?;
-    if !EFFECT_OPS.contains(&op) {
-        return Err(format!("unknown effect op `{op}`"));
+) -> Result<Vec<Action>, String> {
+    let mut actions = Vec::new();
+    // Effects still to look at, next one last.
+    let mut pending = vec![effect];
+    while let Some(effect) = pending.pop() {
+        let obj = effect
+            .as_object()
+            .ok_or_else(|| "effect must be an object".to_string())?;
+        allow(obj, &["op", "args"], "effect")?;
+        let op = req_str(obj, "op", "effect")?;
+        if !EFFECT_OPS.contains(&op) {
+            return Err(format!("unknown effect op `{op}`"));
+        }
+        let args = req(obj, "args", "effect")?
+            .as_array()
+            .ok_or_else(|| "effect args must be an array".to_string())?;
+        match op {
+            "set" => {
+                if args.len() != 2 {
+                    return Err("set takes a signal id and a value".into());
+                }
+                let id = args[0]
+                    .as_str()
+                    .ok_or_else(|| "set signal id must be a string".to_string())?;
+                if !signals.contains(id) {
+                    return Err(format!("unknown signal `{id}`"));
+                }
+                actions.push(Action::Set {
+                    signal: id.to_string(),
+                    value: compile_arg(&args[1], signals, true)?,
+                });
+            }
+            "send" => {
+                if !has_chart {
+                    return Err("send requires a chart".into());
+                }
+                if args.len() != 1 && args.len() != 2 {
+                    return Err("send takes an event name and an optional payload".into());
+                }
+                let event = args[0]
+                    .as_str()
+                    .ok_or_else(|| "send event must be a string".to_string())?;
+                let payload = match args.get(1) {
+                    Some(value) => Some(compile_arg(value, signals, true)?),
+                    None => None,
+                };
+                actions.push(Action::Send {
+                    event: event.to_string(),
+                    payload,
+                });
+            }
+            "batch" => {
+                if args.is_empty() {
+                    return Err("batch takes one or more effects".into());
+                }
+                pending.extend(args.iter().rev());
+            }
+            _ => unreachable!(),
+        }
     }
-    let args = req(obj, "args", "effect")?
-        .as_array()
-        .ok_or_else(|| "effect args must be an array".to_string())?;
-    match op {
-        "set" => {
-            if args.len() != 2 {
-                return Err("set takes a signal id and a value".into());
-            }
-            let id = args[0]
-                .as_str()
-                .ok_or_else(|| "set signal id must be a string".to_string())?;
-            if !signals.contains(id) {
-                return Err(format!("unknown signal `{id}`"));
-            }
-            validate_arg(&args[1], signals, true)?;
-        }
-        "send" => {
-            if !has_chart {
-                return Err("send requires a chart".into());
-            }
-            if args.len() != 1 && args.len() != 2 {
-                return Err("send takes an event name and an optional payload".into());
-            }
-            if args[0].as_str().is_none() {
-                return Err("send event must be a string".into());
-            }
-            if args.len() == 2 {
-                validate_arg(&args[1], signals, true)?;
-            }
-        }
-        "batch" => {
-            if args.is_empty() {
-                return Err("batch takes one or more effects".into());
-            }
-            for nested in args {
-                validate_effect(nested, signals, has_chart)?;
-            }
-        }
-        _ => unreachable!(),
-    }
-    Ok(())
+    Ok(actions)
 }
 
-fn eval_expr<C: ComputeOps>(
-    signals: &BTreeMap<String, Source<ViewValue>>,
-    payload: Option<&ViewValue>,
-    expr: &Value,
-    ctx: &C,
-) -> Result<ViewValue, String> {
-    let obj = expr
-        .as_object()
-        .ok_or_else(|| "expression must be an object".to_string())?;
-    let op = obj
-        .get("op")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "expression missing op".to_string())?;
-    let args = obj
-        .get("args")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "expression missing args".to_string())?;
-    match op {
-        "lit" => {
-            if args.len() != 1 {
-                return Err("lit takes one literal".into());
-            }
-            json_literal(&args[0])
-        }
-        "ref" => {
-            if args.len() != 1 {
-                return Err("ref takes one signal id".into());
-            }
-            let id = args[0]
-                .as_str()
-                .ok_or_else(|| "ref argument must be a string".to_string())?;
-            let source = signals
-                .get(id)
-                .ok_or_else(|| format!("unknown signal `{id}`"))?;
-            Ok(source.get(ctx))
-        }
-        "call" => eval_call(signals, payload, args, ctx),
-        "if" => {
-            if args.len() != 3 {
-                return Err("if takes three arguments".into());
-            }
-            match eval_arg(signals, payload, &args[0], ctx)? {
-                ViewValue::Bool(true) => eval_arg(signals, payload, &args[1], ctx),
-                ViewValue::Bool(false) => eval_arg(signals, payload, &args[2], ctx),
-                _ => Err("if condition must be a boolean".into()),
-            }
-        }
-        "eq" => {
-            if args.len() != 2 {
-                return Err("eq takes two arguments".into());
-            }
-            let left = eval_arg(signals, payload, &args[0], ctx)?;
-            let right = eval_arg(signals, payload, &args[1], ctx)?;
-            Ok(ViewValue::Bool(left == right))
-        }
-        "concat" => {
-            let mut text = String::new();
-            for arg in args {
-                text.push_str(&stringify(&eval_arg(signals, payload, arg, ctx)?));
-            }
-            Ok(ViewValue::Str(text))
-        }
-        "trim" => {
-            if args.len() != 1 {
-                return Err("trim takes one value".into());
-            }
-            let text = stringify(&eval_arg(signals, payload, &args[0], ctx)?);
-            Ok(ViewValue::Str(text.trim().to_string()))
-        }
-        other => Err(format!("unknown expression op `{other}`")),
-    }
+fn source<'a>(signals: &'a Signals, id: &str) -> Result<&'a Source<ViewValue>, String> {
+    signals
+        .get(id)
+        .ok_or_else(|| format!("unknown signal `{id}`"))
 }
 
-fn eval_call<C: ComputeOps>(
-    signals: &BTreeMap<String, Source<ViewValue>>,
+/// Run a compiled expression against the current signal values.
+fn run<C: ComputeOps>(
+    program: &[Step],
+    signals: &Signals,
     payload: Option<&ViewValue>,
-    args: &[Value],
     ctx: &C,
 ) -> Result<ViewValue, String> {
-    if args.is_empty() {
-        return Err("call takes a name".into());
+    fn pop(values: &mut Vec<ViewValue>) -> ViewValue {
+        values.pop().expect("a step only takes what was pushed")
     }
-    let name = args[0]
-        .as_str()
-        .ok_or_else(|| "call name must be a string".to_string())?;
-    let rest = &args[1..];
-    match name {
-        "event" => {
-            if !rest.is_empty() {
-                return Err("event takes no arguments".into());
-            }
-            payload
+    let mut values = Vec::new();
+    let mut at = 0;
+    while let Some(step) = program.get(at) {
+        at += 1;
+        let value = match step {
+            Step::Push(value) => value.clone(),
+            Step::Ref(id) => source(signals, id)?.get(ctx),
+            Step::Event => payload
                 .cloned()
-                .ok_or_else(|| "event is illegal outside an effect".to_string())
-        }
-        "not" => {
-            if rest.len() != 1 {
-                return Err("not takes one boolean".into());
+                .ok_or_else(|| "event is illegal outside an effect".to_string())?,
+            Step::Not => match pop(&mut values) {
+                ViewValue::Bool(flag) => ViewValue::Bool(!flag),
+                _ => return Err("not expects a boolean".into()),
+            },
+            Step::Len => match pop(&mut values) {
+                ViewValue::Str(text) => ViewValue::Int(text.chars().count() as i64),
+                _ => return Err("len expects a string".into()),
+            },
+            Step::Trim => ViewValue::Str(stringify(pop(&mut values)).trim().to_string()),
+            Step::Eq => {
+                let right = pop(&mut values);
+                ViewValue::Bool(pop(&mut values) == right)
             }
-            match eval_arg(signals, payload, &rest[0], ctx)? {
-                ViewValue::Bool(flag) => Ok(ViewValue::Bool(!flag)),
-                _ => Err("not expects a boolean".into()),
-            }
-        }
-        "add" => {
-            if rest.len() < 2 {
-                return Err("add takes two or more integers".into());
-            }
-            let mut sum: i64 = 0;
-            for arg in rest {
-                match eval_arg(signals, payload, arg, ctx)? {
-                    ViewValue::Int(n) => {
-                        sum = sum
-                            .checked_add(n)
-                            .ok_or_else(|| "add overflow".to_string())?;
+            Step::Append => {
+                let more = pop(&mut values);
+                match (pop(&mut values), more) {
+                    // Take over the text instead of copying it, or a deep
+                    // concat would copy it once per level.
+                    (ViewValue::Str(text), more) if text.is_empty() => {
+                        ViewValue::Str(stringify(more))
                     }
-                    _ => return Err("add expects integers".into()),
+                    (ViewValue::Str(mut text), more) => {
+                        text.push_str(&stringify(more));
+                        ViewValue::Str(text)
+                    }
+                    _ => unreachable!("concat starts from a text"),
                 }
             }
-            Ok(ViewValue::Int(sum))
-        }
-        "len" => {
-            if rest.len() != 1 {
-                return Err("len takes one string".into());
+            Step::Add => match (pop(&mut values), pop(&mut values)) {
+                (ViewValue::Int(n), ViewValue::Int(sum)) => ViewValue::Int(
+                    sum.checked_add(n)
+                        .ok_or_else(|| "add overflow".to_string())?,
+                ),
+                _ => return Err("add expects integers".into()),
+            },
+            Step::Unless(otherwise) => {
+                match pop(&mut values) {
+                    ViewValue::Bool(true) => {}
+                    ViewValue::Bool(false) => at = *otherwise,
+                    _ => return Err("if condition must be a boolean".into()),
+                }
+                continue;
             }
-            match eval_arg(signals, payload, &rest[0], ctx)? {
-                ViewValue::Str(text) => Ok(ViewValue::Int(text.chars().count() as i64)),
-                _ => Err("len expects a string".into()),
+            Step::Goto(next) => {
+                at = *next;
+                continue;
             }
-        }
-        other => Err(format!("unknown call `{other}`")),
+        };
+        values.push(value);
     }
-}
-
-fn eval_arg<C: ComputeOps>(
-    signals: &BTreeMap<String, Source<ViewValue>>,
-    payload: Option<&ViewValue>,
-    value: &Value,
-    ctx: &C,
-) -> Result<ViewValue, String> {
-    if value.is_object() {
-        eval_expr(signals, payload, value, ctx)
-    } else {
-        json_literal(value)
-    }
+    Ok(pop(&mut values))
 }
 
 fn json_literal(value: &Value) -> Result<ViewValue, String> {
@@ -854,13 +821,13 @@ fn to_json(value: &ViewValue) -> Value {
     }
 }
 
-fn stringify(value: &ViewValue) -> String {
+fn stringify(value: ViewValue) -> String {
     match value {
         ViewValue::Null => String::new(),
         ViewValue::Bool(true) => "true".into(),
         ViewValue::Bool(false) => "false".into(),
         ViewValue::Int(int) => int.to_string(),
-        ViewValue::Str(text) => text.clone(),
+        ViewValue::Str(text) => text,
     }
 }
 
