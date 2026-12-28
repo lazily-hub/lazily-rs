@@ -335,7 +335,7 @@ where
 /// Generate a fractional key strictly between `lo` and `hi` (each `None` for an
 /// open end), as a byte sequence compared lexicographically. Precondition:
 /// `lo < hi` when both are present.
-fn key_between(lo: Option<&[u8]>, hi: Option<&[u8]>) -> Vec<u8> {
+fn key_between(lo: Option<&[u8]>, mut hi: Option<&[u8]>) -> Vec<u8> {
     let mut result = Vec::new();
     let mut i = 0usize;
     // Safety bound: the shared prefix can be at most lo.len()+hi.len() long.
@@ -356,12 +356,9 @@ fn key_between(lo: Option<&[u8]>, hi: Option<&[u8]>) -> Vec<u8> {
         i += 1;
         if a < b {
             // We dropped strictly below `hi` at this digit, so deeper digits are
-            // bounded only by `lo`'s tail; recurse with an open top.
-            let lo_tail: Vec<u8> = lo
-                .map(|l| l.get(i..).unwrap_or(&[]).to_vec())
-                .unwrap_or_default();
-            result.extend(key_between(Some(&lo_tail), None));
-            return result;
+            // bounded only by `lo`'s tail: go on with an open top. That ends at
+            // the first digit of the tail below 255, or right after the tail.
+            hi = None;
         }
         // a == b: shared prefix digit; continue.
     }
@@ -642,5 +639,67 @@ mod tests {
         fn clone_state_as(&self, peer: PeerId) -> Self {
             self.fork(peer)
         }
+    }
+
+    /// A small deterministic generator (xorshift), so a failure repeats.
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    /// `key_between` as it was: one call per digit of `lo`'s tail.
+    fn key_between_recursive(lo: Option<&[u8]>, hi: Option<&[u8]>) -> Vec<u8> {
+        let mut result = Vec::new();
+        let cap = lo.map_or(0, <[u8]>::len) + hi.map_or(0, <[u8]>::len) + 2;
+        for i in 0..=cap {
+            let a = lo.and_then(|l| l.get(i)).map_or(0, |&d| u16::from(d));
+            let b = hi.map_or(256, |h| h.get(i).map_or(0, |&d| u16::from(d)));
+            if a + 1 < b {
+                result.push(((a + b) / 2) as u8);
+                return result;
+            }
+            result.push(a as u8);
+            if a < b {
+                let tail = lo.and_then(|l| l.get(i + 1..)).unwrap_or(&[]);
+                result.extend(key_between_recursive(Some(tail), None));
+                return result;
+            }
+        }
+        result.push(128);
+        result
+    }
+
+    #[test]
+    fn key_between_mints_the_keys_the_recursive_version_minted() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        const DIGITS: [u8; 6] = [0, 1, 127, 128, 254, 255];
+        for _ in 0..20_000 {
+            let mut key = || -> Option<Vec<u8>> {
+                let len = rng.below(6);
+                (len < 5).then(|| (0..len).map(|_| DIGITS[rng.below(6)]).collect())
+            };
+            let (lo, hi) = (key(), key());
+            let (lo, hi) = (lo.as_deref(), hi.as_deref());
+            assert_eq!(
+                key_between(lo, hi),
+                key_between_recursive(lo, hi),
+                "{lo:?} {hi:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn key_between_takes_a_neighbour_key_of_any_length() {
+        // A peer chooses the key; nothing bounds its length.
+        let lo = vec![255u8; 200_000];
+        let above = key_between(Some(&lo), None);
+        assert!(above > lo && above.len() == lo.len() + 1);
+        let between = key_between(Some(&lo), Some(&above));
+        assert!(lo < between && between < above);
     }
 }

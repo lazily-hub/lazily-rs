@@ -48,7 +48,9 @@
 //!   per-peer max, so a missing non-contiguous op is representable and
 //!   re-requestable — the property a version-vector shortcut cannot provide.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::fmt;
 
 use crate::text_crdt::{TextCrdt, TextOp};
@@ -303,12 +305,21 @@ impl std::error::Error for TreeError {}
 /// The result type for tree mutations.
 pub type Result<T> = std::result::Result<T, TreeError>;
 
+/// What a buffered op can be waiting for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Dependency {
+    Node(TreeNodeId),
+    Op(TreeOpId),
+}
+
 /// A lossless concrete-syntax tree CRDT (M1 core).
 #[derive(Debug, Clone)]
 pub struct LosslessTreeCrdt {
     peer: u64,
     counter: u64,
     nodes: HashMap<TreeNodeId, NodeRecord>,
+    /// Every node (live or not) by parent. A node never changes its parent.
+    child_index: HashMap<TreeNodeId, Vec<TreeNodeId>>,
     frontier: TreeVersionFrontier,
     /// Ops this replica holds (own + adopted), for `diff` / gossip relay.
     log: Vec<TreeOp>,
@@ -346,6 +357,7 @@ impl LosslessTreeCrdt {
             peer,
             counter: 0,
             nodes,
+            child_index: HashMap::new(),
             frontier: TreeVersionFrontier::default(),
             log: Vec::new(),
             buffered: Vec::new(),
@@ -360,6 +372,7 @@ impl LosslessTreeCrdt {
             peer,
             counter: self.counter,
             nodes: self.nodes.clone(),
+            child_index: self.child_index.clone(),
             frontier: self.frontier.clone(),
             log: self.log.clone(),
             buffered: self.buffered.clone(),
@@ -377,34 +390,35 @@ impl LosslessTreeCrdt {
     /// The live children of `parent`, in rendered order.
     fn live_children(&self, parent: TreeNodeId) -> Vec<TreeNodeId> {
         let mut kids: Vec<(&TreeNodeId, &SortKey)> = self
-            .nodes
-            .iter()
-            .filter(|(_, r)| r.parent == Some(parent) && r.tomb.is_none())
+            .child_index
+            .get(&parent)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.nodes.get(id).map(|r| (id, r)))
+            .filter(|(_, r)| r.tomb.is_none())
             .map(|(id, r)| (id, &r.sort))
             .collect();
-        kids.sort_by(|a, b| a.1.cmp(b.1));
+        // Two children with one key keep one order on every replica.
+        kids.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
         kids.into_iter().map(|(id, _)| *id).collect()
     }
 
     /// Render the whole document by concatenating live-leaf text in tree order.
     pub fn render(&self) -> String {
         let mut out = String::new();
-        self.render_into(TreeNodeId::ROOT, &mut out);
-        out
-    }
-
-    fn render_into(&self, id: TreeNodeId, out: &mut String) {
-        let Some(rec) = self.nodes.get(&id) else {
-            return;
-        };
-        match &rec.body {
-            NodeBody::Leaf { text, .. } => out.push_str(&text.text()),
-            NodeBody::Element { .. } => {
-                for child in self.live_children(id) {
-                    self.render_into(child, out);
+        // A peer decides how deep the tree is, so the walk keeps its own stack:
+        // the nodes still to render, next one last.
+        let mut pending = vec![TreeNodeId::ROOT];
+        while let Some(id) = pending.pop() {
+            match self.nodes.get(&id).map(|r| &r.body) {
+                Some(NodeBody::Leaf { text, .. }) => out.push_str(&text.text()),
+                Some(NodeBody::Element { .. }) => {
+                    pending.extend(self.live_children(id).into_iter().rev());
                 }
+                None => {}
             }
         }
+        out
     }
 
     /// The number of live nodes excluding the root — the structural-growth gauge
@@ -555,9 +569,7 @@ impl LosslessTreeCrdt {
             let text = self.leaf_text_mut(node)?;
             *text = text.fork(editor);
             let vv = text.version_vector();
-            for _ in 0..delete_chars {
-                text.delete(start);
-            }
+            text.delete_range(start, delete_chars);
             text.insert_str(start, insert);
             text.delta_since(&vv)
         };
@@ -656,50 +668,97 @@ impl LosslessTreeCrdt {
         self.drain_buffered();
     }
 
+    /// Apply every buffered op whose dependencies are here, in passes over the
+    /// buffer: an op that becomes ready runs later in the same pass when it sits
+    /// behind the op that readied it, and in the next pass when it sits before.
+    ///
+    /// Each op waits under one missing dependency and is looked at again only
+    /// when that arrives, so a batch in the worst order costs no more than one in
+    /// the best.
     fn drain_buffered(&mut self) {
-        loop {
-            let mut progressed = false;
-            let pending = std::mem::take(&mut self.buffered);
-            for op in pending {
-                if self.frontier.contains(op.id) {
-                    continue;
-                }
-                if self.dependencies_ready(&op) {
-                    self.apply_op(&op);
-                    self.record(op);
-                    progressed = true;
-                } else {
-                    self.buffered.push(op);
-                }
+        let mut pending: Vec<Option<TreeOp>> = std::mem::take(&mut self.buffered)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let mut waiting: HashMap<Dependency, Vec<usize>> = HashMap::new();
+        // (pass, position in the buffer), earliest first.
+        let mut due: BinaryHeap<Reverse<(usize, usize)>> =
+            (0..pending.len()).map(|at| Reverse((0, at))).collect();
+        while let Some(Reverse((pass, at))) = due.pop() {
+            let Some(op) = pending[at].take_if(|op| !self.frontier.contains(op.id)) else {
+                pending[at] = None;
+                continue;
+            };
+            if let Some(missing) = self.missing_dependency(&op) {
+                waiting.entry(missing).or_default().push(at);
+                pending[at] = Some(op);
+                continue;
             }
-            if !progressed {
-                break;
+            self.apply_op(&op);
+            let id = op.id;
+            let node = match &op.kind {
+                TreeOpKind::CreateNode { id, .. } => Some(*id),
+                TreeOpKind::SplitLeaf { new, .. } => Some(*new),
+                _ => None,
+            };
+            self.record(op);
+            let arrived = [
+                node.filter(|n| self.nodes.contains_key(n))
+                    .map(Dependency::Node),
+                Some(Dependency::Op(id)),
+                // Dot 0 counts as held as soon as anything from its peer is.
+                Some(Dependency::Op(TreeOpId { counter: 0, ..id })),
+            ];
+            for dependency in arrived.into_iter().flatten() {
+                for next in waiting.remove(&dependency).into_iter().flatten() {
+                    due.push(Reverse((pass + usize::from(next < at), next)));
+                }
             }
         }
+        self.buffered = pending
+            .into_iter()
+            .flatten()
+            .filter(|op| !self.frontier.contains(op.id))
+            .collect();
     }
 
-    fn dependencies_ready(&self, op: &TreeOp) -> bool {
+    /// The first thing `op` needs that this replica does not hold yet.
+    fn missing_dependency(&self, op: &TreeOp) -> Option<Dependency> {
+        let node =
+            |id: &TreeNodeId| (!self.nodes.contains_key(id)).then_some(Dependency::Node(*id));
+        let dot = |id: &TreeOpId| (!self.frontier.contains(*id)).then_some(Dependency::Op(*id));
         match &op.kind {
-            TreeOpKind::CreateNode { parent, .. } => self.nodes.contains_key(parent),
-            TreeOpKind::Tombstone { node } | TreeOpKind::Reorder { node, .. } => {
-                self.nodes.contains_key(node)
+            TreeOpKind::CreateNode { parent, .. } => node(parent),
+            TreeOpKind::Tombstone { node: target } | TreeOpKind::Reorder { node: target, .. } => {
+                node(target)
             }
             // Per-leaf text ops chain off the prior text op (split/merge reseed
             // destructively), so require both the node and its predecessor.
-            TreeOpKind::LeafEdit { node, prev, .. } | TreeOpKind::SplitLeaf { node, prev, .. } => {
-                self.nodes.contains_key(node) && self.frontier.contains(*prev)
+            TreeOpKind::LeafEdit {
+                node: target, prev, ..
             }
+            | TreeOpKind::SplitLeaf {
+                node: target, prev, ..
+            } => node(target).or_else(|| dot(prev)),
             TreeOpKind::MergeLeaves {
                 left,
                 right,
                 prev_left,
                 prev_right,
-            } => {
-                self.nodes.contains_key(left)
-                    && self.nodes.contains_key(right)
-                    && self.frontier.contains(*prev_left)
-                    && self.frontier.contains(*prev_right)
+            } => node(left)
+                .or_else(|| node(right))
+                .or_else(|| dot(prev_left))
+                .or_else(|| dot(prev_right)),
+        }
+    }
+
+    /// Insert a node this replica does not hold yet, and index it by parent.
+    fn insert_node(&mut self, id: TreeNodeId, record: NodeRecord) {
+        if let Entry::Vacant(slot) = self.nodes.entry(id) {
+            if let Some(parent) = record.parent {
+                self.child_index.entry(parent).or_default().push(id);
             }
+            slot.insert(record);
         }
     }
 
@@ -732,7 +791,7 @@ impl LosslessTreeCrdt {
                         text: TextCrdt::from_str(id.0.peer, text),
                     },
                 };
-                self.nodes.insert(
+                self.insert_node(
                     *id,
                     NodeRecord {
                         parent: Some(*parent),
@@ -808,7 +867,7 @@ impl LosslessTreeCrdt {
             };
             rec.text_head = op_id;
         }
-        self.nodes.entry(new).or_insert(NodeRecord {
+        let record = NodeRecord {
             parent,
             sort,
             sort_stamp: op_id,
@@ -818,7 +877,8 @@ impl LosslessTreeCrdt {
             },
             tomb: None,
             text_head: op_id,
-        });
+        };
+        self.insert_node(new, record);
     }
 
     fn apply_merge(&mut self, left: TreeNodeId, right: TreeNodeId, op_id: TreeOpId) {
@@ -866,7 +926,7 @@ fn byte_to_char(s: &str, byte: usize) -> Option<usize> {
 
 /// Generate a fractional key strictly between `lo` and `hi` (each `None` = open
 /// end), compared lexicographically. Mirrors `SeqCrdt::key_between`.
-fn key_between(lo: Option<&[u8]>, hi: Option<&[u8]>) -> Vec<u8> {
+fn key_between(lo: Option<&[u8]>, mut hi: Option<&[u8]>) -> Vec<u8> {
     let mut result = Vec::new();
     let mut i = 0usize;
     let cap = lo.map_or(0, |l| l.len()) + hi.map_or(0, |h| h.len()) + 2;
@@ -883,11 +943,8 @@ fn key_between(lo: Option<&[u8]>, hi: Option<&[u8]>) -> Vec<u8> {
         result.push(a as u8);
         i += 1;
         if a < b {
-            let lo_tail: Vec<u8> = lo
-                .map(|l| l.get(i..).unwrap_or(&[]).to_vec())
-                .unwrap_or_default();
-            result.extend(key_between(Some(&lo_tail), None));
-            return result;
+            // Strictly below `hi` now: only `lo`'s tail still bounds the key.
+            hi = None;
         }
     }
     result.push(128);
@@ -1070,5 +1127,203 @@ mod tests {
                 "diff ops are not in canonical (counter, peer) order: {diff_ids:?}"
             );
         }
+    }
+
+    /// A small deterministic generator (xorshift), so a failure repeats.
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    /// `key_between` as it was: one call per digit of `lo`'s tail.
+    fn key_between_recursive(lo: Option<&[u8]>, hi: Option<&[u8]>) -> Vec<u8> {
+        let mut result = Vec::new();
+        let cap = lo.map_or(0, <[u8]>::len) + hi.map_or(0, <[u8]>::len) + 2;
+        for i in 0..=cap {
+            let a = lo.and_then(|l| l.get(i)).map_or(0, |&d| u16::from(d));
+            let b = hi.map_or(256, |h| h.get(i).map_or(0, |&d| u16::from(d)));
+            if a + 1 < b {
+                result.push(((a + b) / 2) as u8);
+                return result;
+            }
+            result.push(a as u8);
+            if a < b {
+                let tail = lo.and_then(|l| l.get(i + 1..)).unwrap_or(&[]);
+                result.extend(key_between_recursive(Some(tail), None));
+                return result;
+            }
+        }
+        result.push(128);
+        result
+    }
+
+    #[test]
+    fn key_between_mints_the_keys_the_recursive_version_minted() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        const DIGITS: [u8; 6] = [0, 1, 127, 128, 254, 255];
+        for _ in 0..20_000 {
+            let mut key = || -> Option<Vec<u8>> {
+                let len = rng.below(6);
+                (len < 5).then(|| (0..len).map(|_| DIGITS[rng.below(6)]).collect())
+            };
+            let (lo, hi) = (key(), key());
+            let (lo, hi) = (lo.as_deref(), hi.as_deref());
+            assert_eq!(
+                key_between(lo, hi),
+                key_between_recursive(lo, hi),
+                "{lo:?} {hi:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn key_between_takes_a_neighbour_key_of_any_length() {
+        // A peer chooses the key; nothing bounds its length.
+        let lo = vec![255u8; 200_000];
+        let above = key_between(Some(&lo), None);
+        assert!(above > lo && above.len() == lo.len() + 1);
+        let between = key_between(Some(&lo), Some(&above));
+        assert!(lo < between && between < above);
+    }
+
+    fn dot(counter: u64) -> TreeOpId {
+        TreeOpId { counter, peer: 1 }
+    }
+
+    /// `depth` nested nodes, the innermost a leaf reading "leaf".
+    fn chain(depth: u64) -> TreeUpdate {
+        let ops = (1..=depth)
+            .map(|i| TreeOp {
+                id: dot(i),
+                kind: TreeOpKind::CreateNode {
+                    id: TreeNodeId(dot(i)),
+                    parent: if i == 1 {
+                        TreeNodeId::ROOT
+                    } else {
+                        TreeNodeId(dot(i - 1))
+                    },
+                    sort: SortKey {
+                        frac: vec![128],
+                        peer: 1,
+                    },
+                    seed: if i == depth {
+                        leaf(LeafKind::Raw, "leaf")
+                    } else {
+                        elem("e")
+                    },
+                },
+            })
+            .collect();
+        TreeUpdate { ops }
+    }
+
+    #[test]
+    fn a_received_tree_may_nest_deeper_than_the_stack() {
+        const N: u64 = 100_000;
+        let mut update = chain(N);
+        let mut t = LosslessTreeCrdt::new(2);
+        t.apply_update(&update);
+        assert_eq!(t.render(), "leaf");
+        assert_eq!(
+            t.diff(&TreeVersionFrontier::default()).ops.len(),
+            N as usize
+        );
+        let mut f = t.fork(3);
+        let below = TreeNodeId(dot(N - 1));
+        f.create_node(below, Some(TreeNodeId(dot(N))), leaf(LeafKind::Raw, "!"))
+            .unwrap();
+        assert_eq!(f.render(), "leaf!");
+        t.apply_update(&f.diff(&t.frontier()));
+        assert_eq!(t.render(), "leaf!");
+
+        // Every op before the one it depends on.
+        update.ops.reverse();
+        let mut t = LosslessTreeCrdt::new(2);
+        t.apply_update(&update);
+        assert!(t.buffered.is_empty());
+        assert_eq!(t.render(), "leaf");
+    }
+
+    /// `drain_buffered` as it was: whole passes until one applies nothing.
+    fn drain_in_passes(t: &mut LosslessTreeCrdt) {
+        loop {
+            let mut progressed = false;
+            for op in std::mem::take(&mut t.buffered) {
+                if t.frontier.contains(op.id) {
+                    continue;
+                }
+                if t.missing_dependency(&op).is_none() {
+                    t.apply_op(&op);
+                    t.record(op);
+                    progressed = true;
+                } else {
+                    t.buffered.push(op);
+                }
+            }
+            if !progressed {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn buffered_ops_apply_in_the_order_the_passes_applied_them() {
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        let mut out_of_order = 0;
+        for _ in 0..300 {
+            // Two replicas edit concurrently; ship everything shuffled, some ops
+            // twice, some not at all.
+            let mut a = LosslessTreeCrdt::new(1);
+            let para = a.create_node(TreeNodeId::ROOT, None, elem("p")).unwrap();
+            let mut b = a.fork(2);
+            for _ in 0..12 {
+                for t in [&mut a, &mut b] {
+                    let mut leaves: Vec<_> = t.children(para);
+                    leaves.push(para);
+                    let at = leaves[rng.below(leaves.len())];
+                    // An edit that does not fit the node is simply refused.
+                    let _ = match rng.below(5) {
+                        0 | 1 => t
+                            .create_node(para, Some(at), leaf(LeafKind::Raw, "ab"))
+                            .err(),
+                        2 => t.edit_leaf(at, 0, 1, "xy").err(),
+                        3 => t.split_leaf(at, 1).err(),
+                        _ => {
+                            let next = leaves[rng.below(leaves.len())];
+                            t.merge_adjacent_leaves(at, next).err()
+                        }
+                    };
+                }
+            }
+            a.apply_update(&b.diff(&a.frontier()));
+            let mut ops = a.diff(&TreeVersionFrontier::default()).ops;
+            for i in (1..ops.len()).rev() {
+                ops.swap(i, rng.below(i + 1));
+            }
+            let again = ops[rng.below(ops.len())].clone();
+            ops.push(again);
+            if rng.below(2) == 0 {
+                ops.remove(rng.below(ops.len()));
+            }
+
+            let mut expected = LosslessTreeCrdt::new(3);
+            expected.buffered = ops.clone();
+            drain_in_passes(&mut expected);
+            let mut actual = LosslessTreeCrdt::new(3);
+            actual.buffered = ops.clone();
+            actual.drain_buffered();
+
+            let ids = |ops: &[TreeOp]| ops.iter().map(|op| op.id).collect::<Vec<_>>();
+            assert_eq!(ids(&actual.log), ids(&expected.log));
+            assert_eq!(ids(&actual.buffered), ids(&expected.buffered));
+            assert_eq!(actual.render(), expected.render());
+            out_of_order += usize::from(ids(&actual.log) != ids(&ops));
+        }
+        assert!(out_of_order > 100, "the shuffles must exercise buffering");
     }
 }
