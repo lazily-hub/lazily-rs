@@ -571,6 +571,27 @@ impl Drop for RearmGuard<'_> {
     }
 }
 
+/// Subscribes `reader` once the refresh of what it reads has ended, also when
+/// that panics. See [`Context::track_read`].
+struct TrackGuard<'a> {
+    ctx: &'a Context,
+    dependency_id: SlotId,
+    reader: SlotId,
+    /// Of both, before the refresh. It runs user code, which may dispose either
+    /// of them and give its id to another node.
+    generations: [u64; 2],
+}
+
+impl Drop for TrackGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.ctx.inner.borrow_mut();
+        let ids = [self.dependency_id, self.reader];
+        if ids.map(|id| Context::generation_locked(&inner, id)) == self.generations {
+            Context::register_dependency_locked(&mut inner, self.dependency_id, self.reader);
+        }
+    }
+}
+
 /// How far a run of an effect has come.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EffectStage {
@@ -752,13 +773,48 @@ impl Context {
     }
 
     pub(crate) fn register_dependency(&self, dependency_id: SlotId, dependent_id: SlotId) {
+        Self::register_dependency_locked(&mut self.inner.borrow_mut(), dependency_id, dependent_id);
+    }
+
+    /// Register the edge to a node that is about to be read, bringing a stale
+    /// slot up to date **first**.
+    ///
+    /// The other way round, the refresh would report its change to the reader
+    /// too, which is about to read the new value, and an effect would run a
+    /// second time for the same write.
+    fn track_read(&self, dependency_id: SlotId, reader: SlotId) {
+        let guard = {
+            let mut inner = self.inner.borrow_mut();
+            let stale = match Self::get_node(&inner.nodes, dependency_id) {
+                Some(Node::Computed(slot)) => !slot.is_fresh(inner.revision_mode, inner.revision),
+                _ => false,
+            };
+            if !stale {
+                Self::register_dependency_locked(&mut inner, dependency_id, reader);
+                return;
+            }
+            TrackGuard {
+                ctx: self,
+                dependency_id,
+                reader,
+                generations: [dependency_id, reader].map(|id| Self::generation_locked(&inner, id)),
+            }
+        };
+        self.refresh_slot(dependency_id);
+        drop(guard);
+    }
+
+    fn register_dependency_locked(
+        inner: &mut ContextInner,
+        dependency_id: SlotId,
+        dependent_id: SlotId,
+    ) {
         if dependency_id == dependent_id {
             return;
         }
 
         #[cfg(feature = "instrumentation")]
         let mut edge_added = false;
-        let mut inner = self.inner.borrow_mut();
         // Disjoint field borrows: the node comes from `nodes`, the index from
         // its own field, so both can be held at once.
         let inner_mut = &mut *inner;
@@ -1074,11 +1130,14 @@ impl Context {
         handle.read_rc(self)
     }
 
-    /// [`get_rc`](Self::get_rc) without registering a dependency edge — the
-    /// fortified [`Compute`] wrapper registers against its own node instead.
+    /// [`get_rc`](Self::get_rc) without registering a dependency edge.
     fn get_rc_untracked<T: 'static>(&self, handle: &Computed<T>) -> Rc<T> {
         self.refresh_slot(handle.id);
+        self.read_refreshed_rc(handle)
+    }
 
+    /// The value of a slot that was refreshed just now.
+    fn read_refreshed_rc<T: 'static>(&self, handle: &Computed<T>) -> Rc<T> {
         let inner = self.inner.borrow();
         if let Some(Node::Computed(slot)) = Self::get_node(&inner.nodes, handle.id)
             && !slot.value.is_none()
@@ -1111,12 +1170,13 @@ impl Context {
     }
 
     /// Read a computed slot's value **without** registering a dependency edge.
-    /// The fortified `Compute` wrapper (`#lzcellkernel`) uses this and registers
-    /// the edge against its own value-threaded node id instead of the ambient
-    /// tracking frame.
     fn get_slot_untracked<T: Clone + 'static>(&self, id: SlotId) -> T {
         self.refresh_slot(id);
+        self.read_refreshed_slot(id)
+    }
 
+    /// The value of a slot that was refreshed just now.
+    fn read_refreshed_slot<T: Clone + 'static>(&self, id: SlotId) -> T {
         let inner = self.inner.borrow();
         if let Some(Node::Computed(slot)) = Self::get_node(&inner.nodes, id)
             && !slot.value.is_none()
@@ -1421,11 +1481,15 @@ impl Context {
 
     /// Read any node's value by id **without** registering a dependency edge.
     /// A formula (Computed node) is refreshed then read; a source (Source node)
-    /// is read directly. The untracked base of [`read_value`](Self::read_value)
-    /// used by the fortified [`Compute`] view (which registers its own edge).
+    /// is read directly. The base of [`read_value`](Self::read_value).
     pub(crate) fn read_value_untracked<T: Clone + 'static>(&self, id: SlotId) -> T {
         // No-op for non-slot nodes (`refresh_slot` early-returns `false`).
         self.refresh_slot(id);
+        self.read_refreshed_value(id)
+    }
+
+    /// The value of a source, or of a slot that was refreshed just now.
+    fn read_refreshed_value<T: Clone + 'static>(&self, id: SlotId) -> T {
         let inner = self.inner.borrow();
         match Self::get_node(&inner.nodes, id) {
             Some(Node::Computed(slot)) if !slot.value.is_none() => {
@@ -3233,8 +3297,8 @@ impl<'a> Compute<'a> {
 impl<'a, T: Clone + 'static> Read<Compute<'a>> for Computed<T> {
     type Output = T;
     fn read(&self, cx: &Compute<'a>) -> T {
-        cx.ctx.register_dependency(self.id, cx.slot_id);
-        cx.ctx.get_slot_untracked(self.id)
+        cx.ctx.track_read(self.id, cx.slot_id);
+        cx.ctx.read_refreshed_slot(self.id)
     }
 }
 
@@ -3249,8 +3313,8 @@ impl<'a, T: Clone + 'static, M> Read<Compute<'a>> for Source<T, M> {
 impl<'a, T: 'static> ReadRc<Compute<'a>> for Computed<T> {
     type Value = T;
     fn read_rc(&self, cx: &Compute<'a>) -> Rc<T> {
-        cx.ctx.register_dependency(self.id, cx.slot_id);
-        cx.ctx.get_rc_untracked(self)
+        cx.ctx.track_read(self.id, cx.slot_id);
+        cx.ctx.read_refreshed_rc(self)
     }
 }
 
@@ -3429,10 +3493,8 @@ impl ComputeOps for Context {
 
 impl ComputeOps for Compute<'_> {
     fn read_value<T: Clone + 'static>(&self, id: SlotId) -> T {
-        self.ctx.register_dependency(id, self.slot_id);
-        // Untracked base: the edge is already threaded via `slot_id` above, so
-        // the delegate must not register again (would double-register).
-        self.ctx.read_value_untracked::<T>(id)
+        self.ctx.track_read(id, self.slot_id);
+        self.ctx.read_refreshed_value::<T>(id)
     }
 
     fn cell<T: PartialEq + 'static>(&self, value: T) -> Source<T> {

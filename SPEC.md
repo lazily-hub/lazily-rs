@@ -178,7 +178,7 @@ struct EffectNode {
 - **Immediate activation:** `ctx.effect()` runs the callback once during creation
 - **Auto-tracking:** Any Slot or Cell accessed during the callback becomes a dependency
 - **Scheduling:** Dependency invalidation schedules the effect, then the context flushes scheduled effects after the invalidation pass
-- **Coalescing:** An effect scheduled through multiple dependency paths in the same invalidation pass runs once
+- **Coalescing:** An effect scheduled through multiple dependency paths in the same invalidation pass runs once. In a `Context` that also holds when the effect itself is what brings a computed up to date: the refresh comes first and the subscription after it, so the change is not reported to the effect that is reading it
 - **Memo guard:** Effects scheduled by dirty slot dependencies first validate those slots and skip cleanup/rerun when values are unchanged
 - **Cleanup:** Returning a cleanup closure runs it before the next rerun and on disposal
 - **Panics (`Context`, `ThreadSafeContext`):** A panic of an effect, of its cleanup, or of a computed it reads leaves the `set`, `batch` or `effect` call that ran it. When it is caught, the effects that were still waiting run with the next write, and the one that panicked stays subscribed. When a batch callback panics, its writes still count, and its panic wins over one of an effect. In a `ThreadSafeContext` the panic leaves the call on the thread that runs the effects, which may not be the thread that wrote
