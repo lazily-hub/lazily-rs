@@ -350,6 +350,8 @@ A Signal is **composed from existing primitives**, not a parallel engine: a guar
 
 An `Effect` represents a side-effect callback registered with `ctx.effect()`. Effects run immediately, track any Slots or Cells read during that run, and rerun after those dependencies invalidate. Scheduled effect reruns are flushed after the invalidation pass, so diamond dependency paths coalesce to one rerun. Effects scheduled only by dirty Slot dependencies first validate those Slots and skip cleanup/rerun when values are unchanged.
 
+A panic of an effect leaves the call that ran it: `set`, `batch` or `effect`. When it is caught, a `Context` keeps working: the effects that were still waiting run with the next write, and the one that panicked runs again when something it read changes.
+
 Effects can return a cleanup closure. Cleanup runs before the next rerun and when the handle is disposed:
 
 ```rust

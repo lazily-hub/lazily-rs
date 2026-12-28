@@ -1,6 +1,7 @@
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
 #[cfg(not(feature = "vec_edges"))]
@@ -532,13 +533,66 @@ pub struct Context {
     inner: RefCell<ContextInner>,
 }
 
+/// Ends a batch whose body panics.
 struct BatchGuard<'a> {
     ctx: &'a Context,
 }
 
 impl Drop for BatchGuard<'_> {
     fn drop(&mut self) {
-        self.ctx.finish_batch();
+        // The body's panic is the one that leaves the batch. A second one, from
+        // an effect that runs here, would abort the process.
+        let _ = catch_unwind(AssertUnwindSafe(|| self.ctx.finish_batch()));
+    }
+}
+
+/// Clears `flushing_effects` when a drain ends, also when an effect panics:
+/// with the flag left set, no effect of the context would ever run again.
+struct FlushGuard<'a> {
+    ctx: &'a Context,
+}
+
+impl Drop for FlushGuard<'_> {
+    fn drop(&mut self) {
+        self.ctx.inner.borrow_mut().flushing_effects = false;
+    }
+}
+
+/// Dropped only when a refresh of `id` panics. See
+/// [`Context::rearm_after_panic`].
+struct RearmGuard<'a> {
+    ctx: &'a Context,
+    id: SlotId,
+}
+
+impl Drop for RearmGuard<'_> {
+    fn drop(&mut self) {
+        self.ctx.rearm_after_panic(&[self.id]);
+    }
+}
+
+/// How far a run of an effect has come.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EffectStage {
+    /// Finding out whether a dependency changed.
+    Check,
+    /// The cleanup of the previous run. The effect has no dependencies now.
+    Cleanup,
+    Run,
+}
+
+/// Dropped only when a run of an effect panics. Keeps the effect subscribed.
+struct EffectRunGuard<'a> {
+    ctx: &'a Context,
+    id: SlotId,
+    generation: u64,
+    stage: EffectStage,
+}
+
+impl Drop for EffectRunGuard<'_> {
+    fn drop(&mut self) {
+        self.ctx
+            .effect_panicked(self.id, self.generation, self.stage);
     }
 }
 
@@ -1113,6 +1167,7 @@ impl Context {
         let Some(mut frame) = self.begin_refresh(id) else {
             return false;
         };
+        let rearm = RearmGuard { ctx: self, id };
         // The slots whose dependency walk is suspended, outermost first. A chain
         // of computed slots is as long as the data it was derived from, so the
         // walk keeps its own stack rather than the thread's.
@@ -1128,10 +1183,39 @@ impl Context {
             }
             let changed = self.finish_refresh(frame.id, frame.dependency_changed);
             let Some(dependent) = suspended.pop() else {
+                std::mem::forget(rearm);
                 return changed;
             };
             frame = dependent;
             frame.dependency_changed |= changed;
+        }
+    }
+
+    /// Let the next write through `ids` and the stale slots they depend on.
+    ///
+    /// Marking stops at a slot that is dirty, because its readers were told
+    /// already and have not read it since. That does not hold for a reader that
+    /// a panic stopped: it no longer waits to run. So the slots the panic left
+    /// stale become `force_recompute` without `dirty`, which still recomputes
+    /// them on a read and lets marking pass.
+    #[cold]
+    fn rearm_after_panic(&self, ids: &[SlotId]) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.revision_mode {
+            return; // A write marks nothing there, so nothing can stop it.
+        }
+        let mut stack = ids.to_vec();
+        while let Some(id) = stack.pop() {
+            let Some(Node::Computed(slot)) = Self::get_node_mut(&mut inner.nodes, id) else {
+                continue;
+            };
+            let rearmed = !slot.dirty && slot.force_recompute;
+            if rearmed || slot.is_fresh(false, 0) {
+                continue;
+            }
+            slot.dirty = false;
+            slot.force_recompute = true;
+            stack.extend(slot.dependencies.iter().copied());
         }
     }
 
@@ -1412,7 +1496,7 @@ impl Context {
         }
         // Eager puller: re-materializes the formula after every invalidation.
         // `get_rc` refreshes and registers the dependency without deep-cloning.
-        let effect = self.effect(move |ctx| {
+        let effect = self.add_effect(move |ctx| {
             let _ = ctx.get_rc(&Computed::<T>::from_id(id));
         });
         let mut inner = self.inner.borrow_mut();
@@ -1420,6 +1504,10 @@ impl Context {
             slot.eager = true;
         }
         inner.eager_by.insert(id, effect);
+        drop(inner);
+        // Last, because the formula may panic. It is eager then too, and
+        // `make_lazy` finds the puller.
+        self.flush_effects();
     }
 
     /// `#lzcellkernel` — make a formula lazy (revert from eager): dispose its
@@ -1598,7 +1686,11 @@ impl Context {
                 // glitch-free) and marks lazy Slot dependents dirty, but pays no
                 // effect-scheduling flush — the write side of the merge cost law
                 // (relaycell-backpressure-analysis.md §4.0 / §5).
-                if self.invalidate_cell_dependents_now(handle_id) {
+                //
+                // Effects also wait here after another one panicked. The slot
+                // they read may be dirty already, and then the walk does not
+                // reach them.
+                if self.invalidate_cell_dependents_now(handle_id) || self.has_pending_effects() {
                     self.flush_effects();
                 }
             }
@@ -1613,13 +1705,20 @@ impl Context {
     /// applied when the outermost batch completes. Direct cell reads see the
     /// latest values immediately; dependent slots keep their previous cached
     /// values until the batch exits.
+    ///
+    /// Effects run when the outermost batch completes, and a panic of one of
+    /// them leaves that `batch` call. When the callback itself panics, its
+    /// writes still count and its own panic is the one that leaves.
     pub fn batch<F, R>(&self, run: F) -> R
     where
         F: FnOnce(&Context) -> R,
     {
         self.inner.borrow_mut().batch_depth += 1;
-        let _guard = BatchGuard { ctx: self };
-        run(self)
+        let guard = BatchGuard { ctx: self };
+        let result = run(self);
+        std::mem::forget(guard);
+        self.finish_batch();
+        result
     }
 
     fn finish_batch(&self) {
@@ -1647,11 +1746,14 @@ impl Context {
         // once for the entire batch (O(1)), then scan effects for staleness.
         // The push-mode DFS (below) is skipped entirely.
         if self.inner.borrow().revision_mode {
-            self.inner.borrow_mut().revision += 1;
+            {
+                let mut inner = self.inner.borrow_mut();
+                inner.revision += 1;
+                inner.batched_cells.clear();
+                inner.batched_cell_clears.clear();
+                inner.batched_slots.clear();
+            }
             self.flush_effects_revision();
-            self.inner.borrow_mut().batched_cells.clear();
-            self.inner.borrow_mut().batched_cell_clears.clear();
-            self.inner.borrow_mut().batched_slots.clear();
             return;
         }
         // Batch ALL invalidation/clear roots from all changed cells/slots into
@@ -1714,7 +1816,23 @@ impl Context {
     /// The callback may return `()` for no cleanup or a `FnOnce() + 'static`
     /// cleanup closure. Cleanup runs before each rerun and when the effect is
     /// disposed.
+    ///
+    /// A panic of an effect leaves the call that ran it: `set`, `batch` or
+    /// `effect`. When it is caught, the effects that were still waiting run with
+    /// the next write, and the one that panicked runs again when something it
+    /// read changes.
     pub fn effect<F, R>(&self, run: F) -> Effect
+    where
+        F: Fn(&Compute) -> R + 'static,
+        R: EffectCallbackResult + 'static,
+    {
+        let handle = self.add_effect(run);
+        self.flush_effects();
+        handle
+    }
+
+    /// Insert an effect and schedule its first run, without running it.
+    fn add_effect<F, R>(&self, run: F) -> Effect
     where
         F: Fn(&Compute) -> R + 'static,
         R: EffectCallbackResult + 'static,
@@ -1730,7 +1848,6 @@ impl Context {
         self.inner.borrow_mut().all_effect_ids.push(id);
         let handle = Effect::new_generation(id, self.generation(id));
         self.schedule_effect(id, false);
-        self.flush_effects();
         handle
     }
 
@@ -2085,6 +2202,9 @@ impl Context {
     /// than panicking or spinning. Exhaustion is not convergence — the
     /// worklist is left as-is, and the report names the effects that were
     /// cycling.
+    ///
+    /// A panic of an effect leaves the drain. The effects behind it stay in the
+    /// worklist for the next one.
     pub(crate) fn flush_effects(&self) {
         {
             let mut inner = self.inner.borrow_mut();
@@ -2096,6 +2216,7 @@ impl Context {
             // (not per iteration) keeps a terminating flush free of scans.
             inner.drain_runs.clear();
         }
+        let _guard = FlushGuard { ctx: self };
 
         let mut iterations: usize = 0;
         loop {
@@ -2103,10 +2224,7 @@ impl Context {
                 let mut inner = self.inner.borrow_mut();
                 match Self::pop_scheduled_effect(&mut inner) {
                     Some(id) => id,
-                    None => {
-                        inner.flushing_effects = false;
-                        return;
-                    }
+                    None => return,
                 }
             };
 
@@ -2123,7 +2241,6 @@ impl Context {
                 if iterations >= inner.drain_budget {
                     let report = Self::drain_exhaustion_report(&inner, iterations);
                     inner.last_drain_exhaustion = Some(report);
-                    inner.flushing_effects = false;
                     return;
                 }
             }
@@ -2220,7 +2337,53 @@ impl Context {
         self.flush_effects();
     }
 
+    fn has_pending_effects(&self) -> bool {
+        !self.inner.borrow().pending_effects.is_empty()
+    }
+
+    /// Keep an effect subscribed whose run panicked.
+    #[cold]
+    fn effect_panicked(&self, id: SlotId, generation: u64, stage: EffectStage) {
+        let dependencies = {
+            let mut inner = self.inner.borrow_mut();
+            // It may be disposed, and its id may name another node by now.
+            if !Self::generation_matches(&inner, id, generation) {
+                return;
+            }
+            let revision_mode = inner.revision_mode;
+            let Some(Node::Effect(effect)) = Self::get_node_mut(&mut inner.nodes, id) else {
+                return;
+            };
+            // The next write that reaches it runs it, even when that write
+            // changes no value. The revision engine always does that, and there
+            // the flag would run it for every write.
+            effect.force_run |= !revision_mode;
+            effect.dependencies.clone()
+        };
+        match stage {
+            EffectStage::Check => {
+                // The check itself may have scheduled it again.
+                self.remove_pending_effect(id);
+                self.rearm_after_panic(&dependencies);
+            }
+            // No write reaches it now, so it keeps its place in the queue.
+            EffectStage::Cleanup => self.schedule_effect(id, true),
+            EffectStage::Run => {}
+        }
+    }
+
     fn run_effect(&self, id: SlotId) {
+        let mut guard = EffectRunGuard {
+            ctx: self,
+            id,
+            generation: self.generation(id),
+            stage: EffectStage::Check,
+        };
+        self.run_effect_stages(id, &mut guard.stage);
+        std::mem::forget(guard);
+    }
+
+    fn run_effect_stages(&self, id: SlotId, stage: &mut EffectStage) {
         if !self.effect_should_run(id) {
             return;
         }
@@ -2246,8 +2409,10 @@ impl Context {
         }
 
         if let Some(cleanup) = cleanup {
+            *stage = EffectStage::Cleanup;
             cleanup();
         }
+        *stage = EffectStage::Run;
 
         let next_cleanup = {
             let cx = Compute::new(self, id, 0);
@@ -2372,7 +2537,8 @@ impl Context {
         // Store-without-cascade (read-side dual): if clearing the roots reached
         // no Effect, there is nothing to flush — an unobserved op skips the
         // flush machinery entirely and returns after a single frontier walk.
-        if !effects_to_schedule.is_empty() {
+        // As in a write, effects may still wait after another one panicked.
+        if !effects_to_schedule.is_empty() || self.has_pending_effects() {
             for (effect_id, force) in effects_to_schedule.iter().copied() {
                 self.schedule_effect(effect_id, force);
             }
@@ -2593,7 +2759,7 @@ impl Context {
     pub fn is_set<T: 'static>(&self, handle: &Computed<T>) -> bool {
         let inner = self.inner.borrow();
         if let Some(Node::Computed(slot)) = Self::get_node(&inner.nodes, handle.id) {
-            !slot.value.is_none() && !slot.dirty
+            !slot.value.is_none() && !slot.dirty && !slot.force_recompute
         } else {
             false
         }
