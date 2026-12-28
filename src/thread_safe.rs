@@ -334,8 +334,13 @@ struct ThreadSafeTrackingFrame {
     context_id: ThreadSafeContextId,
     /// `None` while reading untracked.
     node_id: Option<SlotId>,
+    /// Whether this is a run of an effect.
+    is_effect: bool,
     known_dependencies: EdgeVec,
     dependencies: SlotIdSet,
+    /// The dependency that an effect reads for the first time in this run, while
+    /// that brings it up to date.
+    first_read: Option<SlotId>,
 }
 
 /// How far a slot got without looking at its dependencies.
@@ -412,41 +417,119 @@ impl Drop for TrackingGuard {
 fn push_tracking_frame_with_known_dependencies(
     context_id: ThreadSafeContextId,
     node_id: SlotId,
+    is_effect: bool,
     known_dependencies: EdgeVec,
 ) -> TrackingGuard {
-    push_tracking_frame(context_id, Some(node_id), known_dependencies)
+    push_tracking_frame(context_id, Some(node_id), is_effect, known_dependencies)
 }
 
 fn push_tracking_frame(
     context_id: ThreadSafeContextId,
     node_id: Option<SlotId>,
+    is_effect: bool,
     known_dependencies: EdgeVec,
 ) -> TrackingGuard {
     THREAD_SAFE_TRACKING_STACK.with(|stack| {
         stack.borrow_mut().push(ThreadSafeTrackingFrame {
             context_id,
             node_id,
+            is_effect,
             known_dependencies,
             dependencies: SlotIdSet::default(),
+            first_read: None,
         });
     });
     TrackingGuard { active: true }
 }
 
-fn track_dependency(context_id: ThreadSafeContextId, dependency_id: SlotId) -> Option<SlotId> {
+/// What a read has to do for the slot or effect that is running.
+#[derive(Default)]
+struct TrackedRead {
+    /// The node to subscribe, unless it was subscribed before it ran.
+    subscribe: Option<SlotId>,
+    /// Whether an effect reads this for the first time in its run.
+    first_of_effect: bool,
+}
+
+fn track_dependency(context_id: ThreadSafeContextId, dependency_id: SlotId) -> TrackedRead {
     THREAD_SAFE_TRACKING_STACK.with(|stack| {
         let mut stack = stack.borrow_mut();
-        for frame in stack.iter_mut().rev() {
-            if frame.context_id == context_id {
-                let newly_tracked = frame.dependencies.insert(dependency_id);
-                if newly_tracked && !frame.known_dependencies.contains(&dependency_id) {
-                    return frame.node_id;
-                }
-                return None;
-            }
+        let Some(frame) = innermost_frame(&mut stack, context_id) else {
+            return TrackedRead::default();
+        };
+        if !frame.dependencies.insert(dependency_id) {
+            return TrackedRead::default();
         }
-        None
+        TrackedRead {
+            subscribe: frame
+                .node_id
+                .filter(|_| !frame.known_dependencies.contains(&dependency_id)),
+            first_of_effect: frame.is_effect,
+        }
     })
+}
+
+fn innermost_frame(
+    stack: &mut [ThreadSafeTrackingFrame],
+    context_id: ThreadSafeContextId,
+) -> Option<&mut ThreadSafeTrackingFrame> {
+    stack
+        .iter_mut()
+        .rev()
+        .find(|frame| frame.context_id == context_id)
+}
+
+/// Set while the first read of a dependency in a run of an effect brings that
+/// dependency up to date. See [`effect_yet_to_read`].
+struct FirstReadGuard {
+    context_id: ThreadSafeContextId,
+}
+
+impl FirstReadGuard {
+    fn new(context_id: ThreadSafeContextId, dependency_id: SlotId) -> Self {
+        Self::set(context_id, Some(dependency_id));
+        Self { context_id }
+    }
+
+    fn set(context_id: ThreadSafeContextId, dependency_id: Option<SlotId>) {
+        THREAD_SAFE_TRACKING_STACK.with(|stack| {
+            if let Some(frame) = innermost_frame(&mut stack.borrow_mut(), context_id) {
+                frame.first_read = dependency_id;
+            }
+        });
+    }
+}
+
+impl Drop for FirstReadGuard {
+    fn drop(&mut self) {
+        Self::set(self.context_id, None);
+    }
+}
+
+/// The effect that this thread is running, if it has read no value of
+/// `dependency_id` in this run.
+///
+/// An effect stays subscribed to what its previous run read, so that no write of
+/// another thread is lost. A change of something it has yet to read is no reason
+/// to run it again: if it reads that at all, it reads the new value. That holds for
+/// a write or clear by the effect itself, and for the refresh that the read causes.
+fn effect_yet_to_read(
+    context_id: ThreadSafeContextId,
+    dependency_id: SlotId,
+    state: &ThreadSafeState,
+) -> Option<SlotId> {
+    let effect = THREAD_SAFE_TRACKING_STACK.with(|stack| {
+        let stack = stack.borrow();
+        // A context runs one effect at a time, and it is among the outermost.
+        let frame = stack
+            .iter()
+            .find(|frame| frame.is_effect && frame.context_id == context_id)?;
+        let unread =
+            !frame.dependencies.contains(&dependency_id) || frame.first_read == Some(dependency_id);
+        frame.node_id.filter(|_| unread)
+    })?;
+    // Disposed while it runs, it may have left its id to a slot.
+    matches!(state.get_node(effect), Some(ThreadSafeNode::Effect(_))).then_some(effect)
 }
 
 fn push_batch_frame(context_id: ThreadSafeContextId) {
@@ -1328,7 +1411,11 @@ impl ThreadSafeInvalidationPlan {
         plan
     }
 
-    fn from_clear_roots_locked<I>(state: &ThreadSafeState, roots: I) -> Self
+    fn from_clear_roots_locked<I>(
+        context_id: ThreadSafeContextId,
+        state: &ThreadSafeState,
+        roots: I,
+    ) -> Self
     where
         I: IntoIterator<Item = SlotId>,
     {
@@ -1377,8 +1464,11 @@ impl ThreadSafeInvalidationPlan {
                         continue;
                     }
                     plan.add_slot_clear(id);
+                    let up_to_date = effect_yet_to_read(context_id, id, state);
                     for dependent_id in sorted_slot_ids(slot.dependents.iter()) {
-                        queue.push_back(dependent_id);
+                        if Some(dependent_id) != up_to_date {
+                            queue.push_back(dependent_id);
+                        }
                     }
                 }
                 Some(ThreadSafeNode::Effect(_)) => {
@@ -2528,9 +2618,23 @@ impl ThreadSafeContext {
     where
         T: Send + Sync + 'static,
     {
-        if let Some(parent_id) = track_dependency(self.context_id(), id) {
-            self.register_dependency(id, parent_id);
+        self.read_tracked_slot(id, || self.read_slot_arc_or_dependencies(id))
+    }
+
+    /// Subscribe the slot or effect that is running to `id`. Returns whether an
+    /// effect reads `id` for the first time in its run.
+    fn track_read(&self, id: SlotId) -> bool {
+        let tracked = track_dependency(self.context_id(), id);
+        if let Some(reader) = tracked.subscribe {
+            self.register_dependency(id, reader);
         }
+        tracked.first_of_effect
+    }
+
+    /// Track a read of a slot, and repeat `read` until the slot is up to date.
+    fn read_tracked_slot<R>(&self, id: SlotId, read: impl Fn() -> ThreadSafeSlotRead<R>) -> R {
+        let first_of_effect = self.track_read(id);
+        let mut first_read = None;
 
         let rearm = RearmGuard { ctx: self, id };
         let value = loop {
@@ -2539,16 +2643,22 @@ impl ThreadSafeContext {
                 continue;
             }
 
-            if self.slot_needs_refresh_without_slot_dependencies(id) {
-                let _ = self.recompute_slot_now(id);
-                continue;
-            }
-
-            match self.read_slot_arc_or_dependencies::<T>(id) {
-                ThreadSafeSlotRead::Fresh(value) => break value,
-                ThreadSafeSlotRead::Refresh(dependencies) => {
-                    self.refresh_slot_with_dependencies(id, dependencies);
+            let without_dependencies = self.slot_needs_refresh_without_slot_dependencies(id);
+            let dependencies = if without_dependencies {
+                EdgeVec::new()
+            } else {
+                match read() {
+                    ThreadSafeSlotRead::Fresh(value) => break value,
+                    ThreadSafeSlotRead::Refresh(dependencies) => dependencies,
                 }
+            };
+            if first_of_effect && first_read.is_none() {
+                first_read = Some(FirstReadGuard::new(self.context_id(), id));
+            }
+            if without_dependencies {
+                let _ = self.recompute_slot_now(id);
+            } else {
+                self.refresh_slot_with_dependencies(id, dependencies);
             }
         };
         std::mem::forget(rearm);
@@ -2607,31 +2717,7 @@ impl ThreadSafeContext {
     where
         T: Clone + Send + Sync + 'static,
     {
-        if let Some(parent_id) = track_dependency(self.context_id(), id) {
-            self.register_dependency(id, parent_id);
-        }
-
-        let rearm = RearmGuard { ctx: self, id };
-        let value = loop {
-            if self.slot_recompute_in_flight(id) {
-                let _ = self.wait_for_slot_recompute(id);
-                continue;
-            }
-
-            if self.slot_needs_refresh_without_slot_dependencies(id) {
-                let _ = self.recompute_slot_now(id);
-                continue;
-            }
-
-            match self.read_slot_or_dependencies(id) {
-                ThreadSafeSlotRead::Fresh(value) => break value,
-                ThreadSafeSlotRead::Refresh(dependencies) => {
-                    self.refresh_slot_with_dependencies(id, dependencies);
-                }
-            }
-        };
-        std::mem::forget(rearm);
-        value
+        self.read_tracked_slot(id, || self.read_slot_or_dependencies(id))
     }
 
     fn read_slot_or_dependencies<T>(&self, id: SlotId) -> ThreadSafeSlotRead<T>
@@ -2797,7 +2883,7 @@ impl ThreadSafeContext {
     /// Run `read` so that nothing it reads becomes a dependency of the slot or
     /// effect that is running.
     pub(crate) fn untracked<R>(&self, read: impl FnOnce() -> R) -> R {
-        let _tracking = push_tracking_frame(self.context_id(), None, EdgeVec::new());
+        let _tracking = push_tracking_frame(self.context_id(), None, false, EdgeVec::new());
         read()
     }
 
@@ -2860,6 +2946,7 @@ impl ThreadSafeContext {
         let _tracking = push_tracking_frame_with_known_dependencies(
             self.context_id(),
             id,
+            false,
             old_dependencies.clone(),
         );
         let _callback_activity = self.callback_activity();
@@ -2945,7 +3032,7 @@ impl ThreadSafeContext {
             }
 
             if notify_dependents {
-                Self::notify_slot_value_changed_locked(&mut state, id);
+                self.invalidate_dependents_locked(&mut state, id);
             }
             publish_fast_path.mark_fresh(true);
             publish_fast_path.finish_recompute();
@@ -3064,9 +3151,7 @@ impl ThreadSafeContext {
     where
         T: Clone + Send + Sync + 'static,
     {
-        if let Some(parent_id) = track_dependency(self.context_id(), handle.id) {
-            self.register_dependency(handle.id, parent_id);
-        }
+        self.track_read(handle.id);
 
         self.cell_fast_path(handle.id)
             .map(|fast_path| fast_path.get())
@@ -3147,7 +3232,7 @@ impl ThreadSafeContext {
         if batching {
             state.batched_cells.push(id);
         } else {
-            Self::invalidate_cell_dependents_locked(&mut state, id);
+            self.invalidate_dependents_locked(&mut state, id);
         }
         !batching
     }
@@ -3238,7 +3323,7 @@ impl ThreadSafeContext {
 
             let mut invalidation_roots = RootVec::new();
             for cell_id in cells.iter() {
-                state.fill_dependent_scratch(*cell_id);
+                self.fill_dependents_to_tell_locked(&mut state, *cell_id);
                 invalidation_roots.extend(state.dependent_scratch.iter().map(|&id| {
                     ThreadSafeInvalidationRoot {
                         id,
@@ -3250,12 +3335,12 @@ impl ThreadSafeContext {
 
             let mut clear_roots = EdgeVec::new();
             for cell_id in cell_clears.iter() {
-                state.fill_dependent_scratch(*cell_id);
+                self.fill_dependents_to_tell_locked(&mut state, *cell_id);
                 let deps: EdgeVec = state.dependent_scratch.as_slice().into();
                 clear_roots.extend(deps.iter().copied());
             }
             clear_roots.extend(slots.iter().copied());
-            Self::clear_frontier_locked(&mut state, clear_roots);
+            self.clear_frontier_locked(&mut state, clear_roots);
         }
         self.flush_effects();
     }
@@ -3587,9 +3672,7 @@ impl ThreadSafeContext {
     /// Refresh a signal's backing slot and register it as a dependency of the
     /// running puller effect, without deep-cloning the value out.
     fn refresh_signal_slot(&self, id: SlotId) {
-        if let Some(parent_id) = track_dependency(self.context_id(), id) {
-            self.register_dependency(id, parent_id);
-        }
+        self.track_read(id);
         let _ = self.refresh_slot(id);
     }
 
@@ -3794,38 +3877,27 @@ impl ThreadSafeContext {
 
         let (run, old_dependencies, cleanup) = {
             let mut state = self.lock_state();
-            // #lzspecedgeindex: the scheduled-effects bitset is authoritative —
-            // an id is queued only if `schedule_effect` pushed it, and that
-            // push is gated on (and sets) the flag. `flush_effects` pops and
-            // deschedules before calling here, so the id is provably absent
-            // and the O(queue) scan can be skipped. Scanning anyway cost O(W)
-            // per effect, i.e. O(W^2) per publish.
-            let scheduled = node_index(id).is_some_and(|idx| {
-                idx < state.scheduled_effects.len() && state.scheduled_effects[idx]
-            });
-            if scheduled {
-                state.pending_effects.retain(|queued| *queued != id);
-                state.deschedule_effect(id);
-            }
+            Self::begin_effect_run_locked(&mut state, id);
             let effect = match state.get_node_mut(id) {
                 Some(ThreadSafeNode::Effect(effect)) => effect,
                 _ => return,
             };
             let old_dependencies: EdgeVec = effect.dependencies.iter().collect();
             let cleanup = effect.cleanup.take();
-            effect.force_run = false;
             (Arc::clone(&effect.run), old_dependencies, cleanup)
         };
 
         if let Some(cleanup) = cleanup {
             *stage = EffectStage::Cleanup;
             cleanup();
+            Self::begin_effect_run_locked(&mut self.lock_state(), id);
         }
         *stage = EffectStage::Run;
 
         let _tracking = push_tracking_frame_with_known_dependencies(
             self.context_id(),
             id,
+            true,
             old_dependencies.clone(),
         );
         let _callback_activity = self.callback_activity();
@@ -3849,6 +3921,26 @@ impl ThreadSafeContext {
         } else if let Some(cleanup) = next_cleanup {
             drop(state);
             cleanup();
+        }
+    }
+
+    /// Forget why the effect was to run: the run that starts now reads
+    /// everything anew.
+    fn begin_effect_run_locked(state: &mut ThreadSafeState, id: SlotId) {
+        // #lzspecedgeindex: the scheduled-effects bitset is authoritative —
+        // an id is queued only if `schedule_effect` pushed it, and that
+        // push is gated on (and sets) the flag. `flush_effects` pops and
+        // deschedules before calling here, so the id is provably absent
+        // and the O(queue) scan can be skipped. Scanning anyway cost O(W)
+        // per effect, i.e. O(W^2) per publish.
+        let scheduled = node_index(id)
+            .is_some_and(|idx| idx < state.scheduled_effects.len() && state.scheduled_effects[idx]);
+        if scheduled {
+            state.pending_effects.retain(|queued| *queued != id);
+            state.deschedule_effect(id);
+        }
+        if let Some(ThreadSafeNode::Effect(effect)) = state.get_node_mut(id) {
+            effect.force_run = false;
         }
     }
 
@@ -3902,13 +3994,13 @@ impl ThreadSafeContext {
         }
     }
 
-    fn clear_slot_now_locked(state: &mut ThreadSafeState, id: SlotId) {
-        Self::clear_frontier_locked(state, [id]);
+    fn clear_slot_now_locked(&self, state: &mut ThreadSafeState, id: SlotId) {
+        self.clear_frontier_locked(state, [id]);
     }
 
     fn clear_slot_now(&self, id: SlotId) {
         let mut state = self.lock_state();
-        Self::clear_slot_now_locked(&mut state, id);
+        self.clear_slot_now_locked(&mut state, id);
     }
 
     /// Clear all dependent slots without changing the cell value.
@@ -3923,7 +4015,7 @@ impl ThreadSafeContext {
                 state.batched_cell_clears.push(handle.id);
                 false
             } else {
-                Self::clear_cell_dependents_locked(&mut state, handle.id);
+                self.clear_cell_dependents_locked(&mut state, handle.id);
                 true
             }
         };
@@ -3933,8 +4025,20 @@ impl ThreadSafeContext {
         }
     }
 
-    fn invalidate_cell_dependents_locked(state: &mut ThreadSafeState, id: SlotId) {
+    /// Collect the dependents of a source or slot that changed in
+    /// `dependent_scratch`, without the running effect if it has yet to read it.
+    fn fill_dependents_to_tell_locked(&self, state: &mut ThreadSafeState, id: SlotId) {
         state.fill_dependent_scratch(id);
+        if state.dependent_scratch.is_empty() {
+            return;
+        }
+        if let Some(effect) = effect_yet_to_read(self.context_id(), id, state) {
+            state.dependent_scratch.retain(|&id| id != effect);
+        }
+    }
+
+    fn invalidate_dependents_locked(&self, state: &mut ThreadSafeState, id: SlotId) {
+        self.fill_dependents_to_tell_locked(state, id);
         let roots: RootVec = state
             .dependent_scratch
             .iter()
@@ -3946,23 +4050,10 @@ impl ThreadSafeContext {
         Self::invalidate_frontier_locked(state, roots);
     }
 
-    fn clear_cell_dependents_locked(state: &mut ThreadSafeState, id: SlotId) {
-        state.fill_dependent_scratch(id);
+    fn clear_cell_dependents_locked(&self, state: &mut ThreadSafeState, id: SlotId) {
+        self.fill_dependents_to_tell_locked(state, id);
         let deps: EdgeVec = state.dependent_scratch.as_slice().into();
-        Self::clear_frontier_locked(state, deps);
-    }
-
-    fn notify_slot_value_changed_locked(state: &mut ThreadSafeState, id: SlotId) {
-        state.fill_dependent_scratch(id);
-        let roots: RootVec = state
-            .dependent_scratch
-            .iter()
-            .map(|&id| ThreadSafeInvalidationRoot {
-                id,
-                force_recompute: true,
-            })
-            .collect();
-        Self::invalidate_frontier_locked(state, roots);
+        self.clear_frontier_locked(state, deps);
     }
 
     #[cfg(test)]
@@ -3982,12 +4073,13 @@ impl ThreadSafeContext {
         ThreadSafeInvalidationPlan::from_roots_locked(state, roots).apply_locked(state);
     }
 
-    fn clear_frontier_locked<I>(state: &mut ThreadSafeState, roots: I)
+    fn clear_frontier_locked<I>(&self, state: &mut ThreadSafeState, roots: I)
     where
         I: IntoIterator<Item = SlotId>,
     {
         state.note_invalidation();
-        ThreadSafeInvalidationPlan::from_clear_roots_locked(state, roots).apply_locked(state);
+        ThreadSafeInvalidationPlan::from_clear_roots_locked(self.context_id(), state, roots)
+            .apply_locked(state);
     }
 
     /// Check whether a slot currently has a cached, fresh value.
@@ -4961,7 +5053,11 @@ mod tests {
         let plan = {
             let state = ctx.lock_state();
             let roots = ThreadSafeContext::dependents_locked(&state, root.id);
-            let plan = ThreadSafeInvalidationPlan::from_clear_roots_locked(&state, roots);
+            let plan = ThreadSafeInvalidationPlan::from_clear_roots_locked(
+                ctx.context_id(),
+                &state,
+                roots,
+            );
             let planned_clears: HashSet<SlotId> = plan.slot_clears.iter().collect();
             let expected_clears = [doubled.id, labeled.id].into_iter().collect::<HashSet<_>>();
 
