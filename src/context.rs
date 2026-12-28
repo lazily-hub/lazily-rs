@@ -1,35 +1,36 @@
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
 #[cfg(not(feature = "vec_edges"))]
 use smallvec::SmallVec;
 
+use crate::arena::Arena;
+pub use crate::arena::SlotId;
 use crate::cell::{Computed, Source};
 use crate::effect::{Effect, EffectCallbackResult};
 use crate::merge::MergePolicy;
+use crate::teardown::{dispose_owned, end_effect};
 
 /// Type alias for the erased compute function stored in slots.
 type ComputeFn = dyn Fn(&Compute) -> AnyValue;
 /// Type alias for the erased equality function stored in slots.
 type EqualsFn = dyn Fn(&AnyValue, &AnyValue) -> bool;
+
+/// How a slot tells whether a new value is no change. Cheap to clone, to be
+/// called while the context is not borrowed.
+#[derive(Clone)]
+pub(crate) enum Equals {
+    /// The `PartialEq` of the type.
+    Same(fn(&AnyValue, &AnyValue) -> bool),
+    /// A predicate of the caller.
+    By(Rc<EqualsFn>),
+}
+
 /// Type alias for the erased effect callback stored in effects.
 type EffectFn = dyn Fn(&Compute) -> Option<Box<dyn FnOnce()>>;
-
-/// Unique identifier for a reactive node (slot or cell).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SlotId(pub(crate) u64);
-
-impl SlotId {
-    /// A sentinel id that never resolves to a live node. A [`Compute`] bound to
-    /// it registers no edges — `register_dependency` no-ops on a missing node —
-    /// so it is the id used for a one-shot *detached* eval outside any recompute
-    /// (`Context::eval_detached`), where the unified `Fn(&Compute)` closure type
-    /// must be honoured without forming spurious dependencies.
-    pub(crate) const DETACHED: SlotId = SlotId(u64::MAX);
-}
 
 #[cfg(not(feature = "vec_edges"))]
 type EdgeVec = SmallVec<[SlotId; 2]>;
@@ -295,6 +296,16 @@ pub(crate) enum AnyValue {
     Heap(Rc<dyn Any>),
 }
 
+impl Clone for AnyValue {
+    fn clone(&self) -> Self {
+        match self {
+            AnyValue::None => AnyValue::None,
+            AnyValue::Inline(buf) => AnyValue::Inline(InlineBuf(buf.0)),
+            AnyValue::Heap(rc) => AnyValue::Heap(Rc::clone(rc)),
+        }
+    }
+}
+
 impl AnyValue {
     /// Erase `value` into either inline storage or a heap `Rc`, picking inline
     /// only when it is safe to store bitwise (small, well-aligned, no drop).
@@ -380,7 +391,7 @@ pub(crate) struct ComputedNode {
     pub(crate) value: AnyValue,
     pub(crate) type_id: TypeTag,
     pub(crate) compute: Rc<ComputeFn>,
-    pub(crate) equals: Option<Box<EqualsFn>>,
+    pub(crate) equals: Option<Equals>,
     pub(crate) dependencies: EdgeVec,
     pub(crate) dependents: EdgeVec,
     pub(crate) dirty: bool,
@@ -504,11 +515,7 @@ struct FactoryEntry {
 // ---------------------------------------------------------------------------
 
 struct ContextInner {
-    nodes: Vec<Option<Node>>,
-    /// Per-slot occupant generation, bumped before an id is recycled.
-    generations: Vec<u64>,
-    next_id: u64,
-    free_ids: Vec<u64>,
+    nodes: Arena<Node>,
     /// #lzspecedgeindex. Hash indexes for promoted (wide) edge lists only; see
     /// `EdgeIndex`. Kept off the nodes so low-degree nodes cost nothing.
     dependents_index: EdgeIndex,
@@ -562,9 +569,7 @@ struct ContextInner {
     /// slot id to the id of the puller `Effect` that drives it. One entry per
     /// eager formula, zero per lazy one (the `EdgeIndex` precedent: per-node
     /// state for the common case, a side table for the rare one). MUST be
-    /// cleared when a formula is disposed or made lazy — it is owner-keyed and
-    /// would otherwise alias a recycled id (the `recycled_id_inherits_nothing`
-    /// hazard).
+    /// cleared when a formula is disposed or made lazy.
     eager_by: HashMap<SlotId, Effect>,
     #[cfg(feature = "instrumentation")]
     instrumentation: crate::instrumentation::InstrumentationCounters,
@@ -620,9 +625,6 @@ struct TrackGuard<'a> {
     ctx: &'a Context,
     dependency_id: SlotId,
     reader: SlotId,
-    /// Of both, before the refresh. It runs user code, which may dispose either
-    /// of them and give its id to another node.
-    generations: [u64; 2],
     /// Until the refresh has returned.
     panicked: bool,
 }
@@ -630,8 +632,8 @@ struct TrackGuard<'a> {
 impl Drop for TrackGuard<'_> {
     fn drop(&mut self) {
         let mut inner = self.ctx.inner.borrow_mut();
-        let ids = [self.dependency_id, self.reader];
-        if ids.map(|id| Context::generation_locked(&inner, id)) == self.generations {
+        // The refresh ran user code, which may have disposed either of them.
+        if inner.nodes.contains(self.dependency_id) {
             Context::register_dependency_locked(&mut inner, self.dependency_id, self.reader);
             if self.panicked {
                 self.note_panic(&mut inner);
@@ -672,14 +674,12 @@ enum EffectStage {
 struct EffectRunGuard<'a> {
     ctx: &'a Context,
     id: SlotId,
-    generation: u64,
     stage: EffectStage,
 }
 
 impl Drop for EffectRunGuard<'_> {
     fn drop(&mut self) {
-        self.ctx
-            .effect_panicked(self.id, self.generation, self.stage);
+        self.ctx.effect_panicked(self.id, self.stage);
     }
 }
 
@@ -737,10 +737,7 @@ impl Context {
     fn new_impl(revision_mode: bool) -> Self {
         Self {
             inner: RefCell::new(ContextInner {
-                nodes: Vec::new(),
-                generations: Vec::new(),
-                next_id: 0,
-                free_ids: Vec::new(),
+                nodes: Arena::default(),
                 dependents_index: EdgeIndex::default(),
                 dependencies_index: EdgeIndex::default(),
                 roots_scratch: EdgeVec::new(),
@@ -767,84 +764,24 @@ impl Context {
         }
     }
 
-    pub(crate) fn alloc_id(&self) -> SlotId {
-        let mut inner = self.inner.borrow_mut();
-        let slot_id = match inner.free_ids.pop() {
-            Some(id) => {
-                let id = SlotId(id);
-                // Belt and braces against id recycling: a fresh node must never
-                // inherit an index entry. Disposal already clears these; this
-                // makes any future removal path safe by construction.
-                if !inner.dependents_index.is_empty() {
-                    inner.dependents_index.remove(&id);
-                }
-                if !inner.dependencies_index.is_empty() {
-                    inner.dependencies_index.remove(&id);
-                }
-                id
-            }
-            None => {
-                let id = SlotId(inner.next_id);
-                inner.next_id += 1;
-                id
-            }
-        };
+    #[inline]
+    fn get_node(nodes: &Arena<Node>, id: SlotId) -> Option<&Node> {
+        nodes.get(id)
+    }
+
+    #[inline]
+    fn get_node_mut(nodes: &mut Arena<Node>, id: SlotId) -> Option<&mut Node> {
+        nodes.get_mut(id)
+    }
+
+    fn insert_node_locked(inner: &mut ContextInner, node: Node) -> SlotId {
         #[cfg(feature = "instrumentation")]
-        {
-            inner.instrumentation.record_node_allocation();
-        }
-        let index = Self::node_index(slot_id).expect("SlotId does not fit usize");
-        if inner.generations.len() <= index {
-            inner.generations.resize(index + 1, 0);
-        }
-        slot_id
+        inner.instrumentation.record_node_allocation();
+        inner.nodes.insert(node)
     }
 
-    fn generation_locked(inner: &ContextInner, id: SlotId) -> u64 {
-        Self::node_index(id)
-            .and_then(|index| inner.generations.get(index))
-            .copied()
-            .unwrap_or(0)
-    }
-
-    fn generation(&self, id: SlotId) -> u64 {
-        Self::generation_locked(&self.inner.borrow(), id)
-    }
-
-    fn generation_matches(inner: &ContextInner, id: SlotId, generation: u64) -> bool {
-        Self::generation_locked(inner, id) == generation
-    }
-
-    fn retire_id_locked(inner: &mut ContextInner, id: SlotId) {
-        if let Some(index) = Self::node_index(id) {
-            inner.generations[index] = inner.generations[index].wrapping_add(1);
-        }
-        inner.free_ids.push(id.0);
-    }
-
-    fn node_index(id: SlotId) -> Option<usize> {
-        usize::try_from(id.0).ok()
-    }
-
-    fn get_node(nodes: &[Option<Node>], id: SlotId) -> Option<&Node> {
-        nodes.get(Self::node_index(id)?)?.as_ref()
-    }
-
-    fn get_node_mut(nodes: &mut [Option<Node>], id: SlotId) -> Option<&mut Node> {
-        nodes.get_mut(Self::node_index(id)?)?.as_mut()
-    }
-
-    fn take_node(nodes: &mut [Option<Node>], id: SlotId) -> Option<Node> {
-        nodes.get_mut(Self::node_index(id)?)?.take()
-    }
-
-    fn insert_node(&self, id: SlotId, node: Node) {
-        let index = Self::node_index(id).expect("SlotId does not fit usize");
-        let mut inner = self.inner.borrow_mut();
-        if inner.nodes.len() <= index {
-            inner.nodes.resize_with(index + 1, || None);
-        }
-        inner.nodes[index] = Some(node);
+    fn insert_node(&self, node: Node) -> SlotId {
+        Self::insert_node_locked(&mut self.inner.borrow_mut(), node)
     }
 
     pub(crate) fn register_dependency(&self, dependency_id: SlotId, dependent_id: SlotId) {
@@ -872,7 +809,6 @@ impl Context {
                 ctx: self,
                 dependency_id,
                 reader,
-                generations: [dependency_id, reader].map(|id| Self::generation_locked(&inner, id)),
                 panicked: true,
             }
         };
@@ -886,7 +822,8 @@ impl Context {
         dependency_id: SlotId,
         dependent_id: SlotId,
     ) {
-        if dependency_id == dependent_id {
+        // A reader may be disposed while it runs. An edge to it would stay.
+        if dependency_id == dependent_id || !inner.nodes.contains(dependent_id) {
             return;
         }
 
@@ -984,10 +921,8 @@ impl Context {
         }
     }
 
-    /// Drop both index side-table entries for `id`.
-    ///
-    /// Mandatory before recycling an id: `free_ids` is LIFO, so a stale entry
-    /// would alias the very next node allocated.
+    /// Drop both index side-table entries for `id`, which is disposed. Nothing
+    /// would find them again.
     fn drop_edge_index_entries(inner: &mut ContextInner, id: SlotId) {
         if !inner.dependencies_index.is_empty() {
             inner.dependencies_index.remove(&id);
@@ -1080,7 +1015,7 @@ impl Context {
     {
         self.slot_with_equals(
             compute,
-            Some(Box::new(|old: &AnyValue, new: &AnyValue| {
+            Some(Equals::Same(|old, new| {
                 let old = unsafe { old.as_t_ref_unchecked::<T>() };
                 let new = unsafe { new.as_t_ref_unchecked::<T>() };
                 old == new
@@ -1120,11 +1055,13 @@ impl Context {
             compute,
             // Internal engine guards on equality (true = equal = suppress);
             // `changed` is its negation (true = propagate).
-            Some(Box::new(move |old: &AnyValue, new: &AnyValue| {
-                let old = unsafe { old.as_t_ref_unchecked::<T>() };
-                let new = unsafe { new.as_t_ref_unchecked::<T>() };
-                !changed(old, new)
-            })),
+            Some(Equals::By(Rc::new(
+                move |old: &AnyValue, new: &AnyValue| {
+                    let old = unsafe { old.as_t_ref_unchecked::<T>() };
+                    let new = unsafe { new.as_t_ref_unchecked::<T>() };
+                    !changed(old, new)
+                },
+            ))),
         )
     }
 
@@ -1154,12 +1091,11 @@ impl Context {
         handle
     }
 
-    fn slot_with_equals<T, F>(&self, compute: F, equals: Option<Box<EqualsFn>>) -> Computed<T>
+    fn slot_with_equals<T, F>(&self, compute: F, equals: Option<Equals>) -> Computed<T>
     where
         T: 'static,
         F: Fn(&Compute) -> T + 'static,
     {
-        let id = self.alloc_id();
         let node = ComputedNode {
             value: AnyValue::None,
             type_id: node_type_tag::<T>(),
@@ -1175,8 +1111,7 @@ impl Context {
             verified_at: 0,
             changed_at: 0,
         };
-        self.insert_node(id, Node::Computed(node));
-        Computed::from_id_generation(id, self.generation(id))
+        Computed::from_id(self.insert_node(Node::Computed(node)))
     }
 
     /// Read the current value of a cell — a [`Computed`] or a [`Source`].
@@ -1500,10 +1435,14 @@ impl Context {
         }
 
         let result = {
-            let cx = Compute::new(self, id, 0);
+            let cx = Compute::new(self, id);
             (compute.as_ref())(&cx)
         };
 
+        // `equals` and the drop of a value are user code. They run while the
+        // context is not borrowed.
+        let unchanged = self.equals_cached(id, &result);
+        let mut replaced = AnyValue::None;
         let changed = {
             let mut inner = self.inner.borrow_mut();
             let (rev_mode, rev) = (inner.revision_mode, inner.revision);
@@ -1512,10 +1451,6 @@ impl Context {
                 _ => return false,
             };
             let had_value = !slot.value.is_none();
-            let unchanged = match (&slot.value, &slot.equals) {
-                (AnyValue::None, _) | (_, None) => false,
-                (old, Some(equals)) => !(rev_mode && slot.force_recompute) && equals(old, &result),
-            };
             slot.dirty = false;
             slot.force_recompute = false;
             if rev_mode {
@@ -1524,7 +1459,7 @@ impl Context {
             if unchanged {
                 false
             } else {
-                slot.value = result;
+                replaced = std::mem::replace(&mut slot.value, result);
                 slot.changed_at = rev;
                 had_value
             }
@@ -1533,8 +1468,31 @@ impl Context {
         if changed {
             self.notify_slot_value_changed(id);
         }
+        drop(replaced);
 
         changed
+    }
+
+    /// Whether `result` is no change to the cached value of a slot.
+    fn equals_cached(&self, id: SlotId, result: &AnyValue) -> bool {
+        let (cached, equals) = {
+            let inner = self.inner.borrow();
+            match Self::get_node(&inner.nodes, id) {
+                Some(Node::Computed(slot))
+                    if !slot.value.is_none() && !(inner.revision_mode && slot.force_recompute) =>
+                {
+                    let Some(equals) = &slot.equals else {
+                        return false;
+                    };
+                    (slot.value.clone(), equals.clone())
+                }
+                _ => return false,
+            }
+        };
+        match equals {
+            Equals::Same(same) => same(&cached, result),
+            Equals::By(same) => same(&cached, result),
+        }
     }
 
     /// Get the value of a cell.
@@ -1604,7 +1562,7 @@ impl Context {
     /// `Fn(&Compute)` closure type when there is no owning node yet — e.g. a
     /// source cell's eager initial value in the keyed-collection family.
     pub(crate) fn eval_detached<T>(&self, f: impl FnOnce(&Compute) -> T) -> T {
-        f(&Compute::new(self, SlotId::DETACHED, 0))
+        f(&Compute::new(self, SlotId::DETACHED))
     }
 
     // -- Cell kernel constructors (`#lzcellkernel`) ------------------------
@@ -1633,7 +1591,7 @@ impl Context {
         M: MergePolicy<T>,
     {
         let source = self.cell(value);
-        Source::from_id_generation(source.id, source.generation)
+        Source::from_id(source.id)
     }
 
     /// `#lzcellkernel` — make a formula eager by id. Idempotent: a
@@ -1694,22 +1652,22 @@ impl Context {
     /// `#lzcellkernel` — tear down a node by id, dispatching on its own kind.
     /// Backs the kind-agnostic `Source::dispose` / `Computed::dispose`.
     pub(crate) fn dispose_node(&self, id: SlotId, generation: u64) {
-        self.dispose_id_generation(id, generation);
+        if u64::from(id.generation()) == generation {
+            self.dispose_id(id);
+        }
     }
 
     // -- Cell API ----------------------------------------------------------
 
     /// Create a new mutable cell with an initial value.
     pub fn cell<T: PartialEq + 'static>(&self, value: T) -> Source<T> {
-        let id = self.alloc_id();
         let node = SourceNode {
             value: AnyValue::from_value(value),
             type_id: node_type_tag::<T>(),
             dependents: EdgeVec::new(),
             changed_at: 0,
         };
-        self.insert_node(id, Node::Source(node));
-        Source::from_id_generation(id, self.generation(id))
+        Source::from_id(self.insert_node(Node::Source(node)))
     }
 
     /// Create a [`Source`] — a cell whose write is a *merge* under
@@ -1724,7 +1682,7 @@ impl Context {
         // A merge cell is just a `Source<T, M>` over an ordinary cell node —
         // same node as a plain cell, the policy lives in `Source<T, M>`'s param.
         let source = self.cell(initial);
-        Source::from_id_generation(source.id, source.generation)
+        Source::from_id(source.id)
     }
 
     /// Fold `op` into a cell's value under policy `M` (the merge write). Reads
@@ -1819,20 +1777,29 @@ impl Context {
         };
 
         if changed {
+            let mut replaced = AnyValue::None;
             {
                 let mut inner = self.inner.borrow_mut();
-                if let Some(Node::Source(c)) = Self::get_node_mut(&mut inner.nodes, handle_id) {
-                    c.value = AnyValue::from_value(new_value);
+                match Self::get_node_mut(&mut inner.nodes, handle_id) {
+                    // The drop of the old value may use the context.
+                    Some(Node::Source(c)) if std::mem::needs_drop::<T>() => {
+                        replaced = std::mem::replace(&mut c.value, AnyValue::from_value(new_value));
+                    }
+                    Some(Node::Source(c)) => c.value = AnyValue::from_value(new_value),
+                    // Comparing the values has disposed it.
+                    _ => return,
                 }
             }
             if self.is_batching() {
                 self.inner.borrow_mut().batched_cells.push(handle_id);
+                drop(replaced);
             } else if self.inner.borrow().revision_mode {
                 // #lzspecrevisionengine: O(1) write — bump the global revision
                 // counter; no dependent cone walk. Slot staleness is detected
                 // lazily on read via `verified_at < revision`. Effects are
                 // notified via the revision-mode flush scan.
                 Self::advance_revision_locked(&mut self.inner.borrow_mut(), &[handle_id]);
+                drop(replaced);
                 self.flush_effects_revision();
             } else {
                 // Store-without-cascade: dirty-mark the dependent cone, then flush
@@ -1846,7 +1813,9 @@ impl Context {
                 // Effects also wait here after another one panicked. The slot
                 // they read may be dirty already, and then the walk does not
                 // reach them.
-                if self.invalidate_cell_dependents_now(handle_id) || self.has_pending_effects() {
+                let scheduled = self.invalidate_cell_dependents_now(handle_id);
+                drop(replaced);
+                if scheduled || self.has_pending_effects() {
                     self.flush_effects();
                 }
             }
@@ -1901,7 +1870,7 @@ impl Context {
         // Batch ALL invalidation/clear roots from all changed cells/slots into
         // ONE DFS pass under a SINGLE `borrow_mut` — avoids N separate
         // `borrow_mut` + DFS-queue allocations for N batched cells (#lzbatchborrow).
-        let all_effects = {
+        let (all_effects, cleared) = {
             let mut inner = self.inner.borrow_mut();
             inner.batched_cells.sort_unstable();
             inner.batched_cells.dedup();
@@ -1944,12 +1913,13 @@ impl Context {
                     clear_roots.extend_from_slice(&c.dependents);
                 }
             }
-            Self::clear_frontier_locked(&mut inner, &clear_roots);
+            let cleared = [
+                Self::clear_frontier_locked(&mut inner, &clear_roots),
+                // Clear slots directly.
+                Self::clear_frontier_locked(&mut inner, &slots),
+            ];
 
-            // Clear slots directly.
-            Self::clear_frontier_locked(&mut inner, &slots);
-
-            std::mem::take(&mut inner.effects_scratch)
+            (std::mem::take(&mut inner.effects_scratch), cleared)
         };
         for (effect_id, force) in &all_effects {
             self.schedule_effect(*effect_id, *force);
@@ -1959,6 +1929,7 @@ impl Context {
             inner.effects_scratch = all_effects;
             inner.revision_mode
         };
+        drop(cleared);
         if revision_mode {
             self.flush_effects_revision();
         } else {
@@ -1995,15 +1966,7 @@ impl Context {
         F: Fn(&Compute) -> R + 'static,
         R: EffectCallbackResult + 'static,
     {
-        let id = self.alloc_id();
-        let listed_at = {
-            let mut inner = self.inner.borrow_mut();
-            let listed_at = inner.all_effect_ids.len();
-            if inner.revision_mode {
-                inner.all_effect_ids.push(id);
-            }
-            listed_at
-        };
+        let mut inner = self.inner.borrow_mut();
         let node = EffectNode {
             run: Rc::new(move |ctx| run(ctx).into_cleanup()),
             dependencies: EdgeVec::new(),
@@ -2012,36 +1975,33 @@ impl Context {
             ran_at: 0,
             late_reads: HashMap::default(),
             failed_at: None,
-            listed_at,
+            listed_at: inner.all_effect_ids.len(),
         };
-        self.insert_node(id, Node::Effect(node));
-        let handle = Effect::new_generation(id, self.generation(id));
+        let id = Self::insert_node_locked(&mut inner, Node::Effect(node));
+        if inner.revision_mode {
+            inner.all_effect_ids.push(id);
+        }
+        drop(inner);
         self.schedule_effect(id, false);
-        handle
+        Effect::from_id(id)
     }
 
     /// Dispose an effect by handle.
     pub fn dispose_effect(&self, handle: &Effect) {
         let torn_down = {
             let mut inner = self.inner.borrow_mut();
-            // Check the kind BEFORE descheduling or taking: a stale effect
-            // handle whose id has been recycled must not tear down the source
-            // or computed node that now owns that id.
-            if !Self::generation_matches(&inner, handle.id, handle.generation)
-                || !matches!(
-                    Self::get_node(&inner.nodes, handle.id),
-                    Some(Node::Effect(_))
-                )
-            {
+            let removed = inner
+                .nodes
+                .remove_if(handle.id, |node| matches!(node, Node::Effect(_)));
+            let Some(Node::Effect(effect)) = removed else {
                 return;
-            }
+            };
             // #lzspecedgeindex: deschedule in O(1) and leave any queue entry as
             // a tombstone rather than scanning `pending_effects` for it. A mass
             // teardown during a flush disposes W effects while the queue still
             // holds W of them, so the scan was O(W) per disposal — 11491
             // ns/effect at width 65536 against 34.2 at width 16, on identical
-            // total work. `pop_scheduled_effect` discards the tombstone, which
-            // is what keeps a recycled id from triggering a spurious run.
+            // total work. `pop_scheduled_effect` discards the tombstone.
             #[cfg(audit_probe)]
             crate::context::audit_probe::record_dispose_queue_len(inner.pending_effects.len());
             // Audit control: `--cfg naive_dispose_scan` restores the eager
@@ -2049,9 +2009,6 @@ impl Context {
             #[cfg(naive_dispose_scan)]
             inner.pending_effects.retain(|queued| *queued != handle.id);
             Self::deschedule_effect(&mut inner, handle.id);
-            let Some(Node::Effect(effect)) = Self::take_node(&mut inner.nodes, handle.id) else {
-                return;
-            };
             if inner.revision_mode {
                 inner.all_effect_ids.swap_remove(effect.listed_at);
                 if let Some(&moved) = inner.all_effect_ids.get(effect.listed_at)
@@ -2061,21 +2018,10 @@ impl Context {
                 }
             }
             Self::remove_dependent_edges_locked(&mut inner, handle.id, &effect.dependencies);
-            // The id is about to be recycled, so drop both index entries — a
-            // stale one would alias the next node allocated with this id.
             Self::drop_edge_index_entries(&mut inner, handle.id);
-            Self::retire_id_locked(&mut inner, handle.id);
             effect
         };
-        // Outside the borrow: the effect owns its run closure and everything it
-        // captured, whose Drop may re-enter the context.
-        let mut torn_down = torn_down;
-        let cleanup = torn_down.cleanup.take();
-        drop(torn_down);
-
-        if let Some(cleanup) = cleanup {
-            cleanup();
-        }
+        end_effect(torn_down.run, torn_down.cleanup);
     }
 
     /// Tear down a derived slot: detach both edge directions, clear the node,
@@ -2092,41 +2038,21 @@ impl Context {
     /// Reading a disposed node throws on the next recompute — the same contract
     /// as [`Context::dispose_effect`] and the JS binding's `disposeSlot`.
     pub fn dispose_slot<T>(&self, handle: &Computed<T>) {
-        {
-            let inner = self.inner.borrow();
-            if !Self::generation_matches(&inner, handle.id, handle.generation)
-                || !matches!(
-                    Self::get_node(&inner.nodes, handle.id),
-                    Some(Node::Computed(_))
-                )
-            {
-                return;
-            }
-        }
         // `#lzcellkernel` — disposing an eager formula tears down its puller
-        // first, so no poisoned effect is stranded and the `eager_by` side
-        // table never aliases a recycled id.
+        // first, so no poisoned effect is stranded.
         self.make_lazy(handle.id);
         let torn_down = {
             let mut inner = self.inner.borrow_mut();
-            // Check the kind BEFORE taking: a stale handle whose id has been
-            // recycled must not tear down whatever now owns it.
-            if !Self::generation_matches(&inner, handle.id, handle.generation)
-                || !matches!(
-                    Self::get_node(&inner.nodes, handle.id),
-                    Some(Node::Computed(_))
-                )
-            {
-                return;
-            }
-            let Some(Node::Computed(slot)) = Self::take_node(&mut inner.nodes, handle.id) else {
+            let removed = inner
+                .nodes
+                .remove_if(handle.id, |node| matches!(node, Node::Computed(_)));
+            let Some(Node::Computed(slot)) = removed else {
                 return;
             };
             Self::remove_dependent_edges_locked(&mut inner, handle.id, &slot.dependencies);
             Self::remove_dependency_edges_locked(&mut inner, handle.id, &slot.dependents);
             Self::invalidate_disposed_dependents_locked(&mut inner, &slot.dependents);
             Self::drop_edge_index_entries(&mut inner, handle.id);
-            Self::retire_id_locked(&mut inner, handle.id);
             slot
         };
         // Drop the node outside the borrow. It owns the compute closure and
@@ -2143,21 +2069,15 @@ impl Context {
     /// need detaching. Same contract as [`Context::dispose_slot`].
     pub fn dispose_cell<T>(&self, handle: &Source<T>) {
         let mut inner = self.inner.borrow_mut();
-        if !Self::generation_matches(&inner, handle.id, handle.generation)
-            || !matches!(
-                Self::get_node(&inner.nodes, handle.id),
-                Some(Node::Source(_))
-            )
-        {
-            return;
-        }
-        let Some(Node::Source(cell)) = Self::take_node(&mut inner.nodes, handle.id) else {
+        let removed = inner
+            .nodes
+            .remove_if(handle.id, |node| matches!(node, Node::Source(_)));
+        let Some(Node::Source(cell)) = removed else {
             return;
         };
         Self::remove_dependency_edges_locked(&mut inner, handle.id, &cell.dependents);
         Self::invalidate_disposed_dependents_locked(&mut inner, &cell.dependents);
         Self::drop_edge_index_entries(&mut inner, handle.id);
-        Self::retire_id_locked(&mut inner, handle.id);
         drop(inner);
         // Same reason as dispose_slot: the cell owns its value, whose Drop may
         // re-enter.
@@ -2201,11 +2121,6 @@ impl Context {
     /// The kind is read from the arena rather than remembered by the caller, so
     /// a teardown scope stores 8 bytes per node and no tag.
     fn dispose_id(&self, id: SlotId) {
-        let generation = self.generation(id);
-        self.dispose_id_generation(id, generation);
-    }
-
-    fn dispose_id_generation(&self, id: SlotId, generation: u64) {
         let kind = match Self::get_node(&self.inner.borrow().nodes, id) {
             Some(Node::Computed(_)) => 0u8,
             Some(Node::Source(_)) => 1,
@@ -2213,9 +2128,9 @@ impl Context {
             None => return,
         };
         match kind {
-            0 => self.dispose_slot(&Computed::<()>::from_id_generation(id, generation)),
-            1 => self.dispose_cell(&Source::<()>::from_id_generation(id, generation)),
-            _ => self.dispose_effect(&Effect::new_generation(id, generation)),
+            0 => self.dispose_slot(&Computed::<()>::from_id(id)),
+            1 => self.dispose_cell(&Source::<()>::from_id(id)),
+            _ => self.dispose_effect(&Effect::from_id(id)),
         }
     }
 
@@ -2266,11 +2181,10 @@ impl Context {
     /// Check whether an effect is still registered.
     pub fn is_effect_active(&self, handle: &Effect) -> bool {
         let inner = self.inner.borrow();
-        Self::generation_matches(&inner, handle.id, handle.generation)
-            && matches!(
-                Self::get_node(&inner.nodes, handle.id),
-                Some(Node::Effect(_))
-            )
+        matches!(
+            Self::get_node(&inner.nodes, handle.id),
+            Some(Node::Effect(_))
+        )
     }
 
     fn schedule_effect(&self, id: SlotId, force: bool) {
@@ -2288,7 +2202,7 @@ impl Context {
             return;
         }
 
-        let idx = Self::node_index(id).expect("SlotId does not fit usize");
+        let idx = id.index();
         let already_scheduled = idx < inner.scheduled_effects.len() && inner.scheduled_effects[idx];
         if !already_scheduled {
             if idx >= inner.scheduled_effects.len() {
@@ -2305,7 +2219,7 @@ impl Context {
     }
 
     fn deschedule_effect(inner: &mut ContextInner, id: SlotId) {
-        let idx = Self::node_index(id).expect("SlotId does not fit usize");
+        let idx = id.index();
         if idx < inner.scheduled_effects.len() {
             inner.scheduled_effects[idx] = false;
         }
@@ -2314,7 +2228,7 @@ impl Context {
     #[cfg(test)]
     fn is_effect_scheduled(&self, id: SlotId) -> bool {
         let inner = self.inner.borrow();
-        let idx = Self::node_index(id).expect("SlotId does not fit usize");
+        let idx = id.index();
         idx < inner.scheduled_effects.len() && inner.scheduled_effects[idx]
     }
 
@@ -2332,7 +2246,7 @@ impl Context {
     /// against 27.8 at width 16, on identical total work.
     fn remove_pending_effect(&self, id: SlotId) {
         let mut inner = self.inner.borrow_mut();
-        let idx = Self::node_index(id).expect("SlotId does not fit usize");
+        let idx = id.index();
         if idx < inner.scheduled_effects.len() && inner.scheduled_effects[idx] {
             inner.pending_effects.retain(|queued| *queued != id);
             inner.scheduled_effects[idx] = false;
@@ -2350,16 +2264,15 @@ impl Context {
     /// flag is clear was disposed (or already run) since it was pushed, so it
     /// is dropped without running.
     ///
-    /// This is what makes a stale entry safe against id recycling, which is the
-    /// hazard the old eager scan existed to prevent. If the id is recycled and
-    /// the new node scheduled, `schedule_effect` sets the flag and pushes
-    /// again; the tombstone then claims the flag and runs the new effect once,
-    /// and the second entry finds the flag clear and is discarded. Exactly one
-    /// run either way.
+    /// The flag belongs to the place of the node, so it may be set for the next
+    /// effect there. That one has an entry of its own.
     fn pop_scheduled_effect(inner: &mut ContextInner) -> Option<SlotId> {
         while let Some(id) = inner.pending_effects.pop_front() {
-            let idx = Self::node_index(id).expect("SlotId does not fit usize");
-            if idx < inner.scheduled_effects.len() && inner.scheduled_effects[idx] {
+            let idx = id.index();
+            if inner.nodes.contains(id)
+                && idx < inner.scheduled_effects.len()
+                && inner.scheduled_effects[idx]
+            {
                 inner.scheduled_effects[idx] = false;
                 return Some(id);
             }
@@ -2407,12 +2320,11 @@ impl Context {
 
             {
                 let mut inner = self.inner.borrow_mut();
-                if let Some(idx) = Self::node_index(id) {
-                    if idx >= inner.drain_runs.len() {
-                        inner.drain_runs.resize(idx + 1, 0);
-                    }
-                    inner.drain_runs[idx] = inner.drain_runs[idx].saturating_add(1);
+                let idx = id.index();
+                if idx >= inner.drain_runs.len() {
+                    inner.drain_runs.resize(idx + 1, 0);
                 }
+                inner.drain_runs[idx] = inner.drain_runs[idx].saturating_add(1);
 
                 iterations += 1;
                 if iterations >= inner.drain_budget {
@@ -2558,13 +2470,9 @@ impl Context {
 
     /// Keep an effect subscribed whose run panicked.
     #[cold]
-    fn effect_panicked(&self, id: SlotId, generation: u64, stage: EffectStage) {
+    fn effect_panicked(&self, id: SlotId, stage: EffectStage) {
         let dependencies = {
             let mut inner = self.inner.borrow_mut();
-            // It may be disposed, and its id may name another node by now.
-            if !Self::generation_matches(&inner, id, generation) {
-                return;
-            }
             let (revision_mode, revision) = (inner.revision_mode, inner.revision);
             let Some(Node::Effect(effect)) = Self::get_node_mut(&mut inner.nodes, id) else {
                 return;
@@ -2594,7 +2502,6 @@ impl Context {
         let mut guard = EffectRunGuard {
             ctx: self,
             id,
-            generation: self.generation(id),
             stage: EffectStage::Check,
         };
         self.run_effect_stages(id, &mut guard.stage);
@@ -2637,16 +2544,17 @@ impl Context {
         *stage = EffectStage::Run;
 
         let next_cleanup = {
-            let cx = Compute::new(self, id, 0);
+            let cx = Compute::new(self, id);
             (run.as_ref())(&cx)
         };
 
         let mut inner = self.inner.borrow_mut();
         if let Some(Node::Effect(effect)) = Self::get_node_mut(&mut inner.nodes, id) {
             effect.cleanup = next_cleanup;
-        } else if let Some(cleanup) = next_cleanup {
+        } else {
+            // It was disposed while it ran.
             drop(inner);
-            cleanup();
+            end_effect(run, next_cleanup);
         }
     }
 
@@ -2775,11 +2683,11 @@ impl Context {
             self.inner.borrow_mut().batched_slots.extend_from_slice(ids);
             return;
         }
-        let effects_to_schedule = {
+        let (effects_to_schedule, cleared) = {
             let mut inner = self.inner.borrow_mut();
             inner.effects_scratch.clear();
-            Self::clear_frontier_locked(&mut inner, ids);
-            std::mem::take(&mut inner.effects_scratch)
+            let cleared = Self::clear_frontier_locked(&mut inner, ids);
+            (std::mem::take(&mut inner.effects_scratch), cleared)
         };
         // Store-without-cascade (read-side dual): if clearing the roots reached
         // no Effect, there is nothing to flush — an unobserved op skips the
@@ -2789,6 +2697,7 @@ impl Context {
             for (effect_id, force) in effects_to_schedule.iter().copied() {
                 self.schedule_effect(effect_id, force);
             }
+            drop(cleared);
             self.flush_effects();
         }
         // Restore the reusable sink so its capacity survives to the next call.
@@ -2802,12 +2711,12 @@ impl Context {
     }
 
     fn clear_slot_now(&self, id: SlotId) {
-        let effects_to_schedule = {
+        let (effects_to_schedule, _cleared) = {
             let mut inner = self.inner.borrow_mut();
             let roots = [id];
             inner.effects_scratch.clear();
-            Self::clear_frontier_locked(&mut inner, &roots);
-            std::mem::take(&mut inner.effects_scratch)
+            let cleared = Self::clear_frontier_locked(&mut inner, &roots);
+            (std::mem::take(&mut inner.effects_scratch), cleared)
         };
         for (effect_id, force) in effects_to_schedule.iter().copied() {
             self.schedule_effect(effect_id, force);
@@ -2833,15 +2742,15 @@ impl Context {
     }
 
     fn clear_cell_dependents_now(&self, id: SlotId) {
-        let effects_to_schedule = {
+        let (effects_to_schedule, _cleared) = {
             let mut inner = self.inner.borrow_mut();
             let roots = match Self::get_node(&inner.nodes, id) {
                 Some(Node::Source(c)) => c.dependents.clone(),
                 _ => return,
             };
             inner.effects_scratch.clear();
-            Self::clear_frontier_locked(&mut inner, &roots);
-            std::mem::take(&mut inner.effects_scratch)
+            let cleared = Self::clear_frontier_locked(&mut inner, &roots);
+            (std::mem::take(&mut inner.effects_scratch), cleared)
         };
         for (effect_id, force) in effects_to_schedule.iter().copied() {
             self.schedule_effect(effect_id, force);
@@ -2970,7 +2879,12 @@ impl Context {
 
     /// Single-borrow DFS value-clearing. Clears slot values and dirty flags
     /// recursively, appending effects to schedule to `effects_scratch`.
-    fn clear_frontier_locked(inner: &mut ContextInner, roots: &[SlotId]) {
+    ///
+    /// Returns the values, whose drop may use the context. The caller drops them
+    /// when the borrow has ended and the effects are scheduled.
+    #[must_use]
+    fn clear_frontier_locked(inner: &mut ContextInner, roots: &[SlotId]) -> Vec<AnyValue> {
+        let mut cleared = Vec::new();
         let nodes = &mut inner.nodes;
         let stack = &mut inner.mark_scratch;
         let effects = &mut inner.effects_scratch;
@@ -2986,7 +2900,10 @@ impl Context {
                     if slot.value.is_none() && !slot.dirty && !slot.force_recompute {
                         continue;
                     }
-                    slot.value = AnyValue::None;
+                    let value = std::mem::replace(&mut slot.value, AnyValue::None);
+                    if matches!(value, AnyValue::Heap(_)) {
+                        cleared.push(value);
+                    }
                     slot.dirty = false;
                     slot.force_recompute = false;
                     for dep_id in &slot.dependents {
@@ -2999,6 +2916,7 @@ impl Context {
                 _ => {}
             }
         }
+        cleared
     }
 
     fn notify_slot_value_changed(&self, id: SlotId) {
@@ -3113,9 +3031,11 @@ impl GraphNode for Effect {
 /// when it drops. See [`Context::child`].
 ///
 /// Records only ids — 8 bytes per node, no boxing — and reads each node's kind
-/// from the arena at teardown.
+/// from the arena at teardown. A member that is gone by then stays out of it,
+/// also when another node has its place.
 ///
-/// A cleanup that panics does not stop the teardown. Its panic leaves the drop
+/// A cleanup that panics, or the drop of something a node captured, does not
+/// stop the teardown. Its panic leaves the drop
 /// when all nodes are gone; of several, the first. When the scope drops because
 /// of a panic, that one goes on and those of the cleanups are discarded.
 pub struct TeardownScope<'ctx> {
@@ -3191,25 +3111,6 @@ impl Drop for TeardownScope<'_> {
     fn drop(&mut self) {
         let owned = std::mem::take(&mut *self.owned.borrow_mut());
         dispose_owned(owned, |id| self.ctx.dispose_id(id));
-    }
-}
-
-/// Ends a teardown scope of any context: disposes all of `owned`, also when a
-/// cleanup panics, and then lets the first panic go on.
-pub(crate) fn dispose_owned(owned: Vec<SlotId>, dispose: impl Fn(SlotId)) {
-    let mut first = None;
-    // Reverse creation order: dependents before what they read, so a scope
-    // does not transiently dangle inside itself while tearing down.
-    for id in owned.into_iter().rev() {
-        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| dispose(id))) {
-            first.get_or_insert(panic);
-        }
-    }
-    // A second panic while the thread unwinds would abort the process.
-    if let Some(panic) = first
-        && !std::thread::panicking()
-    {
-        resume_unwind(panic);
     }
 }
 
@@ -3374,8 +3275,8 @@ impl<T: PartialEq + 'static> Write<Context> for Source<T> {
 /// - **Sole surface:** the closure receives *only* a `Compute`; a normal read
 ///   therefore *cannot* miss tracking. An intentional untracked read is the
 ///   explicitly-named [`Compute::untracked`].
-/// - **Generation-stamped:** `gen` pins the node's liveness at recompute start,
-///   so a read against a disposed/recycled node is detected, never misattributed.
+/// - **Generation-stamped:** the node id holds the generation of the node, so a
+///   read for a disposed node registers nothing, whatever has its place now.
 ///
 /// The escape hatch is closed by the type system. A `Compute` cannot be smuggled
 /// out of its closure into outer state — the borrow it carries does not outlive
@@ -3406,18 +3307,15 @@ impl<T: PartialEq + 'static> Write<Context> for Source<T> {
 pub struct Compute<'a> {
     ctx: &'a Context,
     slot_id: SlotId,
-    #[allow(dead_code)]
-    generation: u64,
     // Not `Send`/`Sync` and cannot outlive `'a` — enforces non-escapability.
     _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl<'a> Compute<'a> {
-    pub(crate) fn new(ctx: &'a Context, slot_id: SlotId, generation: u64) -> Self {
+    pub(crate) fn new(ctx: &'a Context, slot_id: SlotId) -> Self {
         Self {
             ctx,
             slot_id,
-            generation,
             _not_send: std::marker::PhantomData,
         }
     }
@@ -3864,7 +3762,7 @@ mod tests {
             ),
             _ => panic!("expected cell"),
         }
-        assert!(inner.free_ids.contains(&probe.id.0), "ids recycled");
+        assert!(inner.nodes.is_free(probe.id), "ids recycled");
     }
 
     #[test]
@@ -3905,8 +3803,8 @@ mod tests {
             assert_eq!(conn.len(), 2);
         }
         let inner = ctx.inner.borrow();
-        assert!(inner.free_ids.contains(&cell_id.0), "cell recycled");
-        assert!(inner.free_ids.contains(&effect_id.0), "effect recycled");
+        assert!(inner.nodes.is_free(cell_id), "cell recycled");
+        assert!(inner.nodes.is_free(effect_id), "effect recycled");
     }
 
     #[test]
@@ -3952,17 +3850,12 @@ mod tests {
         struct ReentersOnDrop {
             ctx: std::rc::Weak<Context>,
             victim: SlotId,
-            generation: u64,
         }
         impl Drop for ReentersOnDrop {
             fn drop(&mut self) {
                 if let Some(ctx) = self.ctx.upgrade() {
                     // any context call that borrows would do
-                    ctx.dispose_slot(&Computed::<u64> {
-                        id: self.victim,
-                        generation: self.generation,
-                        _marker: std::marker::PhantomData,
-                    });
+                    ctx.dispose_slot(&Computed::<u64>::from_id(self.victim));
                 }
             }
         }
@@ -3975,7 +3868,6 @@ mod tests {
         let reentrant = ReentersOnDrop {
             ctx: std::rc::Rc::downgrade(&ctx),
             victim: victim.id,
-            generation: victim.generation,
         };
         let holder = ctx.computed(move |c| {
             let _ = &reentrant;
@@ -3987,7 +3879,7 @@ mod tests {
         // disposes `victim`. Must not panic.
         ctx.dispose_slot(&holder);
         assert!(
-            ctx.inner.borrow().free_ids.contains(&victim.id.0),
+            ctx.inner.borrow().nodes.is_free(victim.id),
             "the re-entrant disposal must have completed"
         );
     }
@@ -4021,12 +3913,12 @@ mod tests {
                 ),
                 _ => panic!("expected slot"),
             }
-            assert!(inner.free_ids.contains(&recycled.0), "id must be recycled");
+            assert!(inner.nodes.is_free(recycled), "id must be recycled");
         }
 
         // the recycled id is handed to the next node and behaves normally
         let reused = ctx.computed(move |ctx| ctx.get(&src) + 100);
-        assert_eq!(reused.id, recycled);
+        assert_eq!(reused.id.index(), recycled.index());
         assert_eq!(ctx.get(&reused), 101);
         ctx.set(&src, 5);
         assert_eq!(ctx.get(&reused), 105);
@@ -4050,24 +3942,19 @@ mod tests {
             ),
             _ => panic!("expected slot"),
         }
-        assert!(inner.free_ids.contains(&recycled.0), "id must be recycled");
+        assert!(inner.nodes.is_free(recycled), "id must be recycled");
     }
 
     #[test]
     fn dispose_slot_ignores_a_handle_naming_another_kind() {
-        // free_ids is LIFO, so a stale handle can name a live node of a
-        // different kind. Disposing through it must be a no-op, not a teardown.
+        // Disposing through it must be a no-op, not a teardown.
         let ctx = Context::new();
         let cell = ctx.cell(1usize);
-        let stale: Computed<usize> = Computed {
-            id: cell.id,
-            generation: cell.generation,
-            _marker: std::marker::PhantomData,
-        };
+        let stale: Computed<usize> = Computed::from_id(cell.id);
         ctx.dispose_slot(&stale);
         assert_eq!(ctx.get(&cell), 1, "the cell must survive");
         assert!(
-            !ctx.inner.borrow().free_ids.contains(&cell.id.0),
+            !ctx.inner.borrow().nodes.is_free(cell.id),
             "a live node's id must not be recycled"
         );
     }
@@ -4079,7 +3966,11 @@ mod tests {
         ctx.dispose_effect(&stale);
 
         let cell = ctx.cell(1i64);
-        assert_eq!(cell.id, stale.id, "the test requires recycled-id reuse");
+        assert_eq!(
+            cell.id.index(),
+            stale.id.index(),
+            "the test requires recycled-id reuse"
+        );
 
         ctx.dispose_effect(&stale);
         ctx.set(&cell, 2);
@@ -4094,10 +3985,11 @@ mod tests {
 
         let successor = ctx.cell(2i64);
         assert_eq!(
-            successor.id, stale.id,
+            successor.id.index(),
+            stale.id.index(),
             "the test requires recycled-id reuse"
         );
-        assert_ne!(successor.generation, stale.generation);
+        assert_ne!(successor, stale);
 
         ctx.dispose_cell(&stale);
         ctx.set(&successor, 3);
@@ -4256,7 +4148,11 @@ mod tests {
         );
 
         let reused = ctx.computed(move |ctx| ctx.get(&src) + 1);
-        assert_eq!(reused.id, recycled, "id was recycled as expected");
+        assert_eq!(
+            reused.id.index(),
+            recycled.index(),
+            "id was recycled as expected"
+        );
         assert_eq!(ctx.get(&reused), 1, "recycled node computes normally");
         ctx.set(&src, 41);
         assert_eq!(ctx.get(&reused), 42, "recycled node propagates normally");
@@ -4271,36 +4167,32 @@ mod tests {
             let _ = ctx.get(&slot);
         });
 
-        assert_eq!(cell.id, SlotId(0));
-        assert_eq!(slot.id, SlotId(1));
-        assert_eq!(effect.id, SlotId(2));
+        assert_eq!([cell.id, slot.id, effect.id].map(SlotId::index), [0, 1, 2]);
         {
             let inner = ctx.inner.borrow();
-            assert_eq!(inner.nodes.len(), 3);
-            assert_eq!(inner.next_id, 3);
-            assert!(inner.free_ids.is_empty());
-            assert!(matches!(inner.nodes[0].as_ref(), Some(Node::Source(_))));
-            assert!(matches!(inner.nodes[1].as_ref(), Some(Node::Computed(_))));
-            assert!(matches!(inner.nodes[2].as_ref(), Some(Node::Effect(_))));
+            assert_eq!(inner.nodes.places(), 3);
+            assert!(matches!(inner.nodes.get(cell.id), Some(Node::Source(_))));
+            assert!(matches!(inner.nodes.get(slot.id), Some(Node::Computed(_))));
+            assert!(matches!(inner.nodes.get(effect.id), Some(Node::Effect(_))));
         }
 
         effect.dispose(&ctx);
         {
             let inner = ctx.inner.borrow();
-            assert_eq!(inner.nodes.len(), 3);
-            assert_eq!(inner.next_id, 3);
-            assert_eq!(inner.free_ids.as_slice(), &[2]);
-            assert!(inner.nodes[2].is_none());
+            assert_eq!(inner.nodes.places(), 3);
+            assert!(inner.nodes.is_free(effect.id));
+            assert!(!inner.nodes.contains(effect.id));
         }
 
         let reused = ctx.computed(|_| 3i32);
-        assert_eq!(reused.id, SlotId(2));
+        assert_eq!(reused.id.index(), 2);
         {
             let inner = ctx.inner.borrow();
-            assert_eq!(inner.nodes.len(), 3);
-            assert_eq!(inner.next_id, 3);
-            assert!(inner.free_ids.is_empty());
-            assert!(matches!(inner.nodes[2].as_ref(), Some(Node::Computed(_))));
+            assert_eq!(inner.nodes.places(), 3);
+            assert!(matches!(
+                inner.nodes.get(reused.id),
+                Some(Node::Computed(_))
+            ));
         }
     }
 
@@ -4328,7 +4220,7 @@ mod tests {
 
         let inner = ctx.inner.borrow();
         for effect in &effect_a {
-            let idx = Context::node_index(effect.id).unwrap();
+            let idx = effect.id.index();
             if inner.scheduled_effects[idx] {
                 assert_eq!(
                     inner
@@ -4401,7 +4293,7 @@ mod tests {
             !ctx.is_effect_scheduled(effect.id),
             "dispose must clear the scheduled flag"
         );
-        assert_eq!(inner.free_ids.as_slice(), &[effect.id.0]);
+        assert!(inner.nodes.is_free(effect.id));
     }
 
     /// The list of effects that a write in revision mode goes through holds the
@@ -4452,7 +4344,11 @@ mod tests {
                 *run_count.borrow_mut() += 1;
             })
         };
-        assert_eq!(recycled.id, doomed.id, "id must actually be recycled");
+        assert_eq!(
+            recycled.id.index(),
+            doomed.id.index(),
+            "id must actually be recycled"
+        );
         assert_eq!(*run_count.borrow(), 1, "creation runs it once");
 
         // A publish must run it exactly once despite the aliased tombstone.
@@ -4512,7 +4408,7 @@ mod tests {
         // context is not wedged after the panic is caught.
         {
             let inner = ctx.inner.borrow();
-            for node in inner.nodes.iter().flatten() {
+            for node in inner.nodes.iter() {
                 if let Node::Computed(slot) = node {
                     assert!(!slot.in_progress, "in_progress must be cleared on unwind");
                 }
@@ -4614,7 +4510,7 @@ pub mod audit_probe {
             row!(super::AnyValue),
             row!(super::EdgeVec),
             row!(std::rc::Rc<super::ComputeFn>),
-            row!(Option<Box<super::EqualsFn>>),
+            row!(Option<super::Equals>),
             row!(std::rc::Rc<super::EffectFn>),
             row!(Option<Box<dyn FnOnce()>>),
             row!(super::ComputedNode),

@@ -12,8 +12,10 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::context::{GraphNode, Read, SlotId, Write, dispose_owned};
+use crate::arena::Arena;
+use crate::context::{GraphNode, Read, SlotId, Write};
 use crate::merge::MergePolicy;
+use crate::teardown::{dispose_owned, end_effect};
 
 #[cfg(not(feature = "vec_edges"))]
 type EdgeVec = smallvec::SmallVec<[SlotId; 4]>;
@@ -201,16 +203,6 @@ impl AsyncComputedNode {
             AsyncSlotState::Empty => InvalidationResult::AlreadyEmpty,
         }
     }
-
-    pub(crate) fn clear(&mut self) -> Option<JoinHandle<()>> {
-        self.revision += 1;
-        self.value = None;
-        self.error = None;
-        match std::mem::replace(&mut self.state, AsyncSlotState::Empty) {
-            AsyncSlotState::Computing { handle, .. } => Some(handle),
-            _ => None,
-        }
-    }
 }
 
 pub(crate) struct AsyncSourceNode {
@@ -235,16 +227,7 @@ pub(crate) enum AsyncNode {
 }
 
 pub(crate) struct AsyncContextInner {
-    pub(crate) nodes: Vec<Option<AsyncNode>>,
-    /// Per-index generation counter, parallel to `nodes`. Bumped every time the
-    /// node at an index is disposed and its `SlotId` recycled into `free_ids`
-    /// (#lzasyncdispose2). A task spawned for an effect captures the generation
-    /// at spawn time and re-checks it before writing cleanup/edges/`in_flight`
-    /// back, so a run still in-flight across its `.await` can never alias a
-    /// freshly-allocated node that reused the recycled id.
-    generations: Vec<u64>,
-    next_id: u64,
-    free_ids: Vec<u64>,
+    pub(crate) nodes: Arena<AsyncNode>,
     pub(crate) context_id: AsyncContextId,
     batch_depth: usize,
     batched_cells: HashSet<SlotId>,
@@ -294,51 +277,14 @@ impl AsyncContextInner {
         self.deps_pool.push(deps);
     }
 
-    pub(crate) fn alloc_id(&mut self) -> SlotId {
-        match self.free_ids.pop() {
-            Some(id) => SlotId(id),
-            None => {
-                let id = SlotId(self.next_id);
-                self.next_id += 1;
-                id
-            }
-        }
-    }
-
-    fn node_index(id: SlotId) -> Option<usize> {
-        usize::try_from(id.0).ok()
-    }
-
-    /// Current generation of the node slot `id` maps to. A never-allocated index
-    /// reads as `0`, which matches the generation a freshly-allocated node sees.
-    pub(crate) fn generation(&self, id: SlotId) -> u64 {
-        Self::node_index(id)
-            .and_then(|idx| self.generations.get(idx))
-            .copied()
-            .unwrap_or(0)
-    }
-
+    #[inline]
     pub(crate) fn get_node(&self, id: SlotId) -> Option<&AsyncNode> {
-        Self::node_index(id)
-            .and_then(|idx| self.nodes.get(idx))
-            .and_then(|opt| opt.as_ref())
+        self.nodes.get(id)
     }
 
+    #[inline]
     pub(crate) fn get_node_mut(&mut self, id: SlotId) -> Option<&mut AsyncNode> {
-        Self::node_index(id)
-            .and_then(|idx| self.nodes.get_mut(idx))
-            .and_then(|opt| opt.as_mut())
-    }
-
-    pub(crate) fn insert_node(&mut self, id: SlotId, node: AsyncNode) {
-        let index = Self::node_index(id).expect("SlotId does not fit usize");
-        if self.nodes.len() <= index {
-            self.nodes.resize_with(index + 1, || None);
-        }
-        if self.generations.len() <= index {
-            self.generations.resize(index + 1, 0);
-        }
-        self.nodes[index] = Some(node);
+        self.nodes.get_mut(id)
     }
 }
 
@@ -347,7 +293,8 @@ fn register_dependency_locked(
     dependency_id: SlotId,
     dependent_id: SlotId,
 ) {
-    if dependency_id == dependent_id {
+    // The run of a reader that was disposed may go on. An edge to it would stay.
+    if dependency_id == dependent_id || !inner.nodes.contains(dependent_id) {
         return;
     }
     if let Some(node) = inner.get_node_mut(dependent_id) {
@@ -412,8 +359,8 @@ impl GraphNode for AsyncEffectHandle {
 /// is already an `Arc` over shared state, so owning one is cheap and makes the
 /// scope `Send` and `'static`-able.
 ///
-/// A cleanup that panics does not stop the teardown, as in a
-/// [`TeardownScope`](crate::TeardownScope).
+/// As in a [`TeardownScope`](crate::TeardownScope), a member that is gone by then
+/// stays out of the teardown, and a cleanup that panics does not stop it.
 pub struct AsyncTeardownScope {
     ctx: AsyncContext,
     owned: Mutex<Vec<SlotId>>,
@@ -506,11 +453,17 @@ pub struct AsyncContext {
 
 pub struct AsyncComputed<T> {
     pub(crate) id: SlotId,
-    pub(crate) generation: u64,
     pub(crate) _marker: PhantomData<T>,
 }
 
 impl<T> AsyncComputed<T> {
+    fn from_id(id: SlotId) -> Self {
+        Self {
+            id,
+            _marker: PhantomData,
+        }
+    }
+
     /// This cell's graph id, for [`AsyncContext::clear_slots`].
     ///
     /// `clear_slots` takes ids rather than handles because the roots of one
@@ -535,7 +488,7 @@ impl<T> Copy for AsyncComputed<T> {}
 // the async flavor.
 impl<T> PartialEq for AsyncComputed<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.generation == other.generation
+        self.id == other.id
     }
 }
 
@@ -545,7 +498,7 @@ impl<T> fmt::Debug for AsyncComputed<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AsyncComputed")
             .field("id", &self.id)
-            .field("generation", &self.generation)
+            .field("generation", &self.id.generation())
             .finish()
     }
 }
@@ -556,8 +509,16 @@ pub type AsyncSlotHandle<T> = AsyncComputed<T>;
 
 pub struct AsyncSource<T> {
     pub(crate) id: SlotId,
-    pub(crate) generation: u64,
     pub(crate) _marker: PhantomData<T>,
+}
+
+impl<T> AsyncSource<T> {
+    fn from_id(id: SlotId) -> Self {
+        Self {
+            id,
+            _marker: PhantomData,
+        }
+    }
 }
 
 impl<T> Clone for AsyncSource<T> {
@@ -570,7 +531,7 @@ impl<T> Copy for AsyncSource<T> {}
 // Node identity, matching the single-threaded `Source`. See `AsyncComputed`.
 impl<T> PartialEq for AsyncSource<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.generation == other.generation
+        self.id == other.id
     }
 }
 
@@ -580,7 +541,7 @@ impl<T> fmt::Debug for AsyncSource<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AsyncSource")
             .field("id", &self.id)
-            .field("generation", &self.generation)
+            .field("generation", &self.id.generation())
             .finish()
     }
 }
@@ -591,7 +552,6 @@ pub type AsyncCellHandle<T> = AsyncSource<T>;
 
 pub struct AsyncEffectHandle {
     pub(crate) id: SlotId,
-    pub(crate) generation: u64,
 }
 
 impl Clone for AsyncEffectHandle {
@@ -658,12 +618,9 @@ impl<T> Copy for AsyncSignalHandle<T> {}
 
 pub struct AsyncComputeContext {
     pub(crate) _context_id: AsyncContextId,
+    /// The node that runs. It finds nothing once that is disposed, also when
+    /// another node has its place (#lzasyncdispose2).
     pub(crate) _node_id: SlotId,
-    /// Generation of `_node_id` captured when this context's run was spawned.
-    /// Live dependency-edge writes keyed by `_node_id` are skipped once the
-    /// node's current generation diverges — i.e. the node was disposed and its
-    /// id potentially recycled mid-run (#lzasyncdispose2).
-    pub(crate) _node_gen: u64,
     pub(crate) inner: Arc<Mutex<AsyncContextInner>>,
     pub(crate) dependencies: Arc<Mutex<HashSet<SlotId>>>,
 }
@@ -689,9 +646,7 @@ impl AsyncComputeContext {
     {
         self.dependencies.lock().insert(handle.id);
         let mut inner = self.inner.lock();
-        if inner.generation(self._node_id) == self._node_gen {
-            register_dependency_locked(&mut inner, handle.id, self._node_id);
-        }
+        register_dependency_locked(&mut inner, handle.id, self._node_id);
         match inner.get_node(handle.id) {
             Some(AsyncNode::Source(cell)) => cell
                 .value
@@ -708,12 +663,7 @@ impl AsyncComputeContext {
         T: Clone + Send + Sync + 'static,
     {
         self.dependencies.lock().insert(handle.id);
-        {
-            let mut inner = self.inner.lock();
-            if inner.generation(self._node_id) == self._node_gen {
-                register_dependency_locked(&mut inner, handle.id, self._node_id);
-            }
-        }
+        register_dependency_locked(&mut self.inner.lock(), handle.id, self._node_id);
         self.owning_context().read_slot(handle)
     }
 
@@ -775,12 +725,7 @@ impl AsyncComputeContext {
         T: Clone + Send + Sync + 'static,
     {
         self.dependencies.lock().insert(handle.id);
-        {
-            let mut inner = self.inner.lock();
-            if inner.generation(self._node_id) == self._node_gen {
-                register_dependency_locked(&mut inner, handle.id, self._node_id);
-            }
-        }
+        register_dependency_locked(&mut self.inner.lock(), handle.id, self._node_id);
         let inner_arc = self.inner.clone();
         // Copy the handle so the returned future does not borrow the `handle`
         // parameter; this keeps the future independent of caller-local handles.
@@ -816,6 +761,8 @@ impl AsyncComputeContext {
 
 fn spawn_async_compute(ctx: &AsyncContext, slot_id: SlotId) -> watch::Receiver<AsyncCompletion> {
     let inner_arc: Arc<Mutex<AsyncContextInner>> = ctx.inner.clone();
+    // It may have the last share of a value, whose drop may use the context.
+    let mut _replaced_notifier = None;
     let mut inner = inner_arc.lock();
 
     let (compute, context_id, spawn_revision) = match inner.get_node(slot_id) {
@@ -838,13 +785,11 @@ fn spawn_async_compute(ctx: &AsyncContext, slot_id: SlotId) -> watch::Receiver<A
 
     let deps_arc = inner.take_deps();
     let deps_for_extract = deps_arc.clone();
-    let slot_gen = inner.generation(slot_id);
 
     let join_handle = tokio::spawn(async move {
         let compute_ctx = AsyncComputeContext {
             _context_id: context_id,
             _node_id: slot_id,
-            _node_gen: slot_gen,
             inner: inner_for_compute.clone(),
             dependencies: deps_arc,
         };
@@ -853,6 +798,8 @@ fn spawn_async_compute(ctx: &AsyncContext, slot_id: SlotId) -> watch::Receiver<A
         // completes, so moving the set out saves a full `HashSet` clone per
         // compute and lets the capacity be recycled with it (`#lzrsdeppool`).
         let deps = std::mem::take(&mut *deps_for_extract.lock());
+        // Its drop may use the context, so it outlives the lock.
+        let mut replaced = None;
         {
             let mut inner = inner_for_compute.lock();
             let current_revision = match inner.get_node(slot_id) {
@@ -873,15 +820,19 @@ fn spawn_async_compute(ctx: &AsyncContext, slot_id: SlotId) -> watch::Receiver<A
             AsyncContext::update_dependencies(&mut inner, slot_id, &deps);
             inner.recycle_deps(deps_for_extract, deps);
             if let Some(AsyncNode::Computed(slot)) = inner.get_node_mut(slot_id) {
+                replaced = slot.value.clone();
                 slot.transition_to_resolved(spawn_revision, result.clone());
             }
         }
+        // Before those who wait go on. Should it panic, they find the result in
+        // the slot.
+        drop(replaced);
         let _ = tx_clone.send(AsyncCompletion::Resolved(result));
     });
 
     if let Some(AsyncNode::Computed(slot)) = inner.get_node_mut(slot_id) {
         slot.transition_to_computing(join_handle);
-        slot.notifier = Some(tx);
+        _replaced_notifier = slot.notifier.replace(tx);
     }
 
     rx
@@ -898,10 +849,7 @@ impl AsyncContext {
         let context_id = AsyncContextId(NEXT_ASYNC_CONTEXT_ID.fetch_add(1, Ordering::Relaxed));
         Self {
             inner: Arc::new(Mutex::new(AsyncContextInner {
-                nodes: Vec::new(),
-                generations: Vec::new(),
-                next_id: 0,
-                free_ids: Vec::new(),
+                nodes: Arena::default(),
                 context_id,
                 batch_depth: 0,
                 batched_cells: HashSet::new(),
@@ -937,22 +885,11 @@ impl AsyncContext {
     where
         T: PartialEq + Clone + Send + Sync + 'static,
     {
-        let (id, generation);
-        {
-            let mut inner = self.inner.lock();
-            id = inner.alloc_id();
-            generation = inner.generation(id);
-            let node = AsyncSourceNode {
-                value: Arc::new(value),
-                dependents: EdgeVec::new(),
-            };
-            inner.insert_node(id, AsyncNode::Source(node));
-        }
-        AsyncSource {
-            id,
-            generation,
-            _marker: PhantomData,
-        }
+        let node = AsyncSourceNode {
+            value: Arc::new(value),
+            dependents: EdgeVec::new(),
+        };
+        AsyncSource::from_id(self.inner.lock().nodes.insert(AsyncNode::Source(node)))
     }
 
     /// Compatibility constructor for the pre-Cell-kernel API.
@@ -1002,6 +939,8 @@ impl AsyncContext {
     {
         let dependents;
         let is_batching;
+        // Its drop may use the context, so it outlives the lock.
+        let _replaced;
         {
             let mut inner = self.inner.lock();
             is_batching = inner.batch_depth > 0;
@@ -1014,7 +953,7 @@ impl AsyncContext {
                         .expect("type mismatch in AsyncContext::set_cell")
                         == value);
                     if changed {
-                        cell.value = Arc::new(value);
+                        _replaced = std::mem::replace(&mut cell.value, Arc::new(value));
                         if is_batching {
                             inner.batched_cells.insert(handle.id);
                             return;
@@ -1091,6 +1030,12 @@ impl AsyncContext {
         register_dependency_locked(&mut inner, dependency_id, dependent_id);
     }
 
+    /// Those of `ids` that were not disposed since they were read.
+    fn live_ids(inner: &AsyncContextInner, ids: &HashSet<SlotId>) -> EdgeVec {
+        let live = |id: &SlotId| inner.nodes.contains(*id);
+        ids.iter().copied().filter(live).collect()
+    }
+
     fn update_dependencies(
         inner: &mut AsyncContextInner,
         node_id: SlotId,
@@ -1108,8 +1053,9 @@ impl AsyncContext {
                 edge_remove(&mut c.dependents, node_id);
             }
         }
+        let live = Self::live_ids(inner, new_deps);
         if let Some(AsyncNode::Computed(s)) = inner.get_node_mut(node_id) {
-            s.dependencies = new_deps.iter().copied().collect();
+            s.dependencies = live;
         }
         for new_id in new_deps {
             if let Some(AsyncNode::Computed(s)) = inner.get_node_mut(*new_id) {
@@ -1225,7 +1171,6 @@ impl AsyncContext {
         let ctx = AsyncComputeContext {
             _context_id: context_id,
             _node_id: SlotId::DETACHED,
-            _node_gen: 0,
             inner: self.inner.clone(),
             dependencies: Arc::new(Mutex::new(HashSet::new())),
         };
@@ -1266,30 +1211,19 @@ impl AsyncContext {
             let fut = compute(ctx);
             Box::pin(async move { Arc::new(fut.await) as Arc<AsyncAny> })
         });
-        let (id, generation);
-        {
-            let mut inner = self.inner.lock();
-            id = inner.alloc_id();
-            generation = inner.generation(id);
-            let node = AsyncComputedNode {
-                state: AsyncSlotState::Empty,
-                value: None,
-                error: None,
-                revision: 0,
-                compute: compute_arc,
-                sync_compute: None,
-                equals,
-                dependencies: EdgeVec::new(),
-                dependents: EdgeVec::new(),
-                notifier: None,
-            };
-            inner.insert_node(id, AsyncNode::Computed(node));
-        }
-        AsyncComputed {
-            id,
-            generation,
-            _marker: PhantomData,
-        }
+        let node = AsyncComputedNode {
+            state: AsyncSlotState::Empty,
+            value: None,
+            error: None,
+            revision: 0,
+            compute: compute_arc,
+            sync_compute: None,
+            equals,
+            dependencies: EdgeVec::new(),
+            dependents: EdgeVec::new(),
+            notifier: None,
+        };
+        AsyncComputed::from_id(self.inner.lock().nodes.insert(AsyncNode::Computed(node)))
     }
 
     /// Read the current value of a cell (`#lzcellkernel`). A [`Computed`]
@@ -1314,7 +1248,7 @@ impl AsyncContext {
         // closure is deliberately NOT called while `inner` is held: it is user
         // code that reads sources, and those reads re-lock `inner`. Running it
         // under the lock would deadlock the context on its own reader.
-        let (resolved, sync_compute, node_gen) = {
+        let (resolved, sync_compute) = {
             let inner = self.inner.lock();
             match inner.get_node(handle.id) {
                 Some(AsyncNode::Computed(slot)) => match &slot.state {
@@ -1327,12 +1261,11 @@ impl AsyncContext {
                                     .clone(),
                             ),
                             None,
-                            0,
                         )
                     }
-                    _ => (None, slot.sync_compute.clone(), inner.generation(handle.id)),
+                    _ => (None, slot.sync_compute.clone()),
                 },
-                _ => (None, None, 0),
+                _ => (None, None),
             }
         };
         if let Some(value) = resolved {
@@ -1344,21 +1277,23 @@ impl AsyncContext {
         let cx = AsyncComputeContext {
             _context_id: self.inner.lock().context_id,
             _node_id: handle.id,
-            _node_gen: node_gen,
             inner: Arc::clone(&self.inner),
             dependencies: Arc::new(Mutex::new(HashSet::new())),
         };
         let value = sync_compute(&cx);
-        let deps: EdgeVec = cx.dependencies.lock().iter().copied().collect();
+        let deps = std::mem::take(&mut *cx.dependencies.lock());
 
+        // Its drop may use the context, so it outlives the lock.
+        let mut _replaced = None;
         let mut inner = self.inner.lock();
+        let deps = Self::live_ids(&inner, &deps);
         match inner.get_node_mut(handle.id) {
             Some(AsyncNode::Computed(slot)) => {
                 // Re-check: a concurrent reader may have resolved it first. Either
                 // value is correct (same pure compute), so keep the stored one
                 // rather than racing to overwrite.
                 if !matches!(slot.state, AsyncSlotState::Resolved) {
-                    slot.value = Some(value);
+                    _replaced = slot.value.replace(value);
                     slot.state = AsyncSlotState::Resolved;
                     slot.dependencies = deps;
                 }
@@ -1403,30 +1338,19 @@ impl AsyncContext {
         // code path (dispose, invalidate, edge walks) unchanged.
         let unused: Arc<AsyncComputeFn> =
             Arc::new(|_| Box::pin(async { Arc::new(()) as Arc<AsyncAny> }));
-        let (id, generation);
-        {
-            let mut inner = self.inner.lock();
-            id = inner.alloc_id();
-            generation = inner.generation(id);
-            let node = AsyncComputedNode {
-                state: AsyncSlotState::Empty,
-                value: None,
-                error: None,
-                revision: 0,
-                compute: unused,
-                sync_compute: Some(sync_compute),
-                equals: Some(equals),
-                dependencies: EdgeVec::new(),
-                dependents: EdgeVec::new(),
-                notifier: None,
-            };
-            inner.insert_node(id, AsyncNode::Computed(node));
-        }
-        AsyncComputed {
-            id,
-            generation,
-            _marker: PhantomData,
-        }
+        let node = AsyncComputedNode {
+            state: AsyncSlotState::Empty,
+            value: None,
+            error: None,
+            revision: 0,
+            compute: unused,
+            sync_compute: Some(sync_compute),
+            equals: Some(equals),
+            dependencies: EdgeVec::new(),
+            dependents: EdgeVec::new(),
+            notifier: None,
+        };
+        AsyncComputed::from_id(self.inner.lock().nodes.insert(AsyncNode::Computed(node)))
     }
 
     /// Drop a derived cell's memo and that of everything downstream, so the next
@@ -1575,11 +1499,9 @@ impl AsyncContext {
         Fut: Future<Output = Option<C>> + Send + 'static,
         C: FnOnce() + Send + 'static,
     {
-        let (id, generation);
+        let id;
         {
             let mut inner = self.inner.lock();
-            id = inner.alloc_id();
-            generation = inner.generation(id);
             let effect_fn: Arc<AsyncEffectFn> = Arc::new(move |ctx| {
                 let fut = effect(ctx);
                 Box::pin(async move { fut.await.map(|c| Box::new(c) as BoxedCleanupFn) })
@@ -1592,12 +1514,11 @@ impl AsyncContext {
                 force_run: true,
                 in_flight: None,
             };
-            inner.insert_node(id, AsyncNode::Effect(node));
+            id = inner.nodes.insert(AsyncNode::Effect(node));
             Self::schedule_async_effect(&mut inner, id);
         }
-        let handle = AsyncEffectHandle { id, generation };
         self.flush_async_effects();
-        handle
+        AsyncEffectHandle { id }
     }
 
     /// How many nodes currently depend on `node` — the size of its reverse edge
@@ -1627,8 +1548,7 @@ impl AsyncContext {
     /// Check whether an async effect is still registered.
     pub fn is_async_effect_active(&self, handle: &AsyncEffectHandle) -> bool {
         let inner = self.inner.lock();
-        inner.generation(handle.id) == handle.generation
-            && matches!(inner.get_node(handle.id), Some(AsyncNode::Effect(_)))
+        matches!(inner.get_node(handle.id), Some(AsyncNode::Effect(_)))
     }
 
     /// Detach `id` from both edge directions of everything it touches.
@@ -1662,24 +1582,6 @@ impl AsyncContext {
                 _ => {}
             }
         }
-    }
-
-    /// Bump the generation for `id` and recycle it (`#lzasyncdispose2`).
-    ///
-    /// The bump must happen BEFORE the id enters the free list, so a task still
-    /// in-flight for the disposed node fails its generation re-check and cannot
-    /// write into whatever node a later `alloc_id` puts at this index.
-    fn retire_id_locked(inner: &mut AsyncContextInner, id: SlotId) {
-        let Some(idx) = AsyncContextInner::node_index(id) else {
-            return;
-        };
-        if idx < inner.nodes.len() {
-            inner.nodes[idx] = None;
-        }
-        if idx < inner.generations.len() {
-            inner.generations[idx] += 1;
-        }
-        inner.free_ids.push(id.0);
     }
 
     /// Invalidate the cone that read a node being disposed, without scheduling
@@ -1739,7 +1641,7 @@ impl AsyncContext {
 
     /// Tear down an async derived slot: cancel any in-flight recompute, detach
     /// both edge directions, invalidate the surviving readers, and recycle the
-    /// id behind a generation bump.
+    /// id.
     ///
     /// # In-flight computations
     ///
@@ -1747,71 +1649,55 @@ impl AsyncContext {
     /// to finish**: the `JoinHandle` is aborted and any result it would have
     /// produced is discarded. This follows
     /// [`Self::dispose_async_effect`]'s established precedent
-    /// (`#lzasyncdispose2`) rather than inventing a second convention — the
-    /// generation counter is bumped before the id is recycled, so even a task
-    /// that wins the race against `abort` fails its generation re-check and
-    /// cannot write into whatever node later reuses the id.
+    /// (`#lzasyncdispose2`) rather than inventing a second convention. A task
+    /// that wins the race against `abort` finds no node with the id, whatever has
+    /// its place by then.
     pub fn dispose_slot<T>(&self, handle: &AsyncComputed<T>) {
-        let (in_flight, notifier, stale) = {
+        let mut slot = {
             let mut inner = self.inner.lock();
-            // Check the kind BEFORE removing: a stale handle whose id has been
-            // recycled must not tear down whatever now owns it.
-            if inner.generation(handle.id) != handle.generation
-                || !matches!(inner.get_node(handle.id), Some(AsyncNode::Computed(_)))
-            {
-                return;
-            }
-            let Some(idx) = AsyncContextInner::node_index(handle.id) else {
-                return;
-            };
-            let Some(node) = inner.nodes[idx].take() else {
+            let removed = inner
+                .nodes
+                .remove_if(handle.id, |node| matches!(node, AsyncNode::Computed(_)));
+            let Some(node) = removed else {
                 return;
             };
             Self::detach_edges_locked(&mut inner, handle.id, &node);
-            let AsyncNode::Computed(mut slot) = node else {
+            let AsyncNode::Computed(slot) = node else {
                 return;
             };
-            let stale = slot.dependents.clone();
-            let in_flight = slot.clear();
-            let notifier = slot.notifier.take();
-            Self::retire_id_locked(&mut inner, handle.id);
-            (in_flight, notifier, stale)
+            slot
         };
-        if let Some(in_flight) = in_flight {
+        if let InvalidationResult::HadInFlight(in_flight) = slot.invalidate() {
             in_flight.abort();
         }
-        drop(notifier);
-        self.invalidate_disposed_dependents(&stale);
+        drop(slot.notifier.take());
+        self.invalidate_disposed_dependents(&slot.dependents);
+        // The slot is dropped here, after all else: its value and what its
+        // compute captured may use the context, or panic.
     }
 
     /// Tear down an async source cell: detach its dependents, invalidate them,
-    /// and recycle the id behind a generation bump.
+    /// and recycle the id.
     ///
     /// Cells are pure sources with no dependencies and no in-flight state, so
     /// only downstream edges need detaching.
     pub fn dispose_cell<T>(&self, handle: &AsyncSource<T>) {
-        let stale = {
+        let cell = {
             let mut inner = self.inner.lock();
-            if inner.generation(handle.id) != handle.generation
-                || !matches!(inner.get_node(handle.id), Some(AsyncNode::Source(_)))
-            {
-                return;
-            }
-            let Some(idx) = AsyncContextInner::node_index(handle.id) else {
-                return;
-            };
-            let Some(node) = inner.nodes[idx].take() else {
+            let removed = inner
+                .nodes
+                .remove_if(handle.id, |node| matches!(node, AsyncNode::Source(_)));
+            let Some(node) = removed else {
                 return;
             };
             Self::detach_edges_locked(&mut inner, handle.id, &node);
             let AsyncNode::Source(cell) = node else {
                 return;
             };
-            let stale = cell.dependents.clone();
-            Self::retire_id_locked(&mut inner, handle.id);
-            stale
+            cell
         };
-        self.invalidate_disposed_dependents(&stale);
+        // The value is dropped after that, as in `dispose_slot`.
+        self.invalidate_disposed_dependents(&cell.dependents);
     }
 
     /// Tear down whatever node `id` names, dispatching on its own kind.
@@ -1822,20 +1708,10 @@ impl AsyncContext {
             Some(AsyncNode::Effect(_)) => 2,
             None => return,
         };
-        let marker = std::marker::PhantomData;
-        let generation = self.inner.lock().generation(id);
         match kind {
-            0 => self.dispose_slot(&AsyncComputed::<()> {
-                id,
-                generation,
-                _marker: marker,
-            }),
-            1 => self.dispose_cell(&AsyncSource::<()> {
-                id,
-                generation,
-                _marker: marker,
-            }),
-            _ => self.dispose_async_effect(&AsyncEffectHandle { id, generation }),
+            0 => self.dispose_slot(&AsyncComputed::<()>::from_id(id)),
+            1 => self.dispose_cell(&AsyncSource::<()>::from_id(id)),
+            _ => self.dispose_async_effect(&AsyncEffectHandle { id }),
         }
     }
 
@@ -1874,57 +1750,26 @@ impl AsyncContext {
     }
 
     pub fn dispose_async_effect(&self, handle: &AsyncEffectHandle) {
-        let (cleanup, in_flight) = {
+        let effect = {
             let mut inner = self.inner.lock();
-            if inner.generation(handle.id) != handle.generation
-                || !matches!(inner.get_node(handle.id), Some(AsyncNode::Effect(_)))
-            {
+            let removed = inner
+                .nodes
+                .remove_if(handle.id, |node| matches!(node, AsyncNode::Effect(_)));
+            let Some(node) = removed else {
                 return;
-            }
+            };
             inner.pending_async_effects.retain(|&id| id != handle.id);
             inner.scheduled_async_effects.remove(&handle.id);
-            let (cleanup, in_flight) = match inner.get_node_mut(handle.id) {
-                Some(AsyncNode::Effect(e)) => {
-                    let deps = e.dependencies.clone();
-                    let prior_cleanup = e.cleanup.take();
-                    let prior_in_flight = e.in_flight.take();
-                    for dep_id in &deps {
-                        match inner.get_node_mut(*dep_id) {
-                            Some(AsyncNode::Computed(s)) => {
-                                edge_remove(&mut s.dependents, handle.id);
-                            }
-                            Some(AsyncNode::Source(c)) => {
-                                edge_remove(&mut c.dependents, handle.id);
-                            }
-                            _ => {}
-                        }
-                    }
-                    (prior_cleanup, prior_in_flight)
-                }
-                _ => return,
+            Self::detach_edges_locked(&mut inner, handle.id, &node);
+            let AsyncNode::Effect(effect) = node else {
+                return;
             };
-            let index = usize::try_from(handle.id.0).ok();
-            if let Some(idx) = index
-                && idx < inner.nodes.len()
-            {
-                inner.nodes[idx] = None;
-                // Bump the generation BEFORE recycling the id so any task still
-                // in-flight for this effect fails its generation re-check and
-                // cannot write into the node a future `alloc_id` reuses here
-                // (#lzasyncdispose2).
-                if idx < inner.generations.len() {
-                    inner.generations[idx] += 1;
-                }
-                inner.free_ids.push(handle.id.0);
-            }
-            (cleanup, in_flight)
+            effect
         };
-        if let Some(in_flight) = in_flight {
+        if let Some(in_flight) = effect.in_flight {
             in_flight.abort();
         }
-        if let Some(cleanup) = cleanup {
-            cleanup();
-        }
+        end_effect(effect.effect_fn, effect.cleanup);
     }
 
     // -- Signal API --------------------------------------------------------
@@ -1999,9 +1844,10 @@ impl AsyncContext {
     }
 
     fn schedule_async_effect(inner: &mut AsyncContextInner, id: SlotId) {
-        if let Some(AsyncNode::Effect(e)) = inner.get_node_mut(id) {
-            e.force_run = true;
-        }
+        let Some(AsyncNode::Effect(e)) = inner.get_node_mut(id) else {
+            return;
+        };
+        e.force_run = true;
         if inner.scheduled_async_effects.insert(id) {
             inner.pending_async_effects.push(id);
         }
@@ -2057,20 +1903,10 @@ impl AsyncContext {
                     }
                 }
                 let inner_for_ctx = ctx_inner.clone();
-                // Capture the generation of this effect at spawn time. Every
-                // write keyed by `effect_id` below re-checks it so a run still
-                // in-flight after a concurrent `dispose_async_effect` (which
-                // bumps the generation and recycles the id) can never alias a
-                // freshly-allocated node that reused the id (#lzasyncdispose2).
-                let effect_gen = {
-                    let inner = self.inner.lock();
-                    inner.generation(effect_id)
-                };
                 let join = tokio::spawn(async move {
                     {
                         let mut inner = inner_for_ctx.lock();
-                        if inner.generation(effect_id) == effect_gen
-                            && let Some(AsyncNode::Effect(e)) = inner.get_node_mut(effect_id)
+                        if let Some(AsyncNode::Effect(e)) = inner.get_node_mut(effect_id)
                             && let Some(cleanup) = e.cleanup.take()
                         {
                             drop(inner);
@@ -2079,6 +1915,11 @@ impl AsyncContext {
                     }
                     let (context_id, deps_arc) = {
                         let mut inner = inner_for_ctx.lock();
+                        // Disposed since the spawn, before `in_flight` was
+                        // there to abort, or by its own cleanup.
+                        if !inner.nodes.contains(effect_id) {
+                            return;
+                        }
                         let deps = inner.take_deps();
                         (inner.context_id, deps)
                     };
@@ -2086,7 +1927,6 @@ impl AsyncContext {
                     let compute_ctx = AsyncComputeContext {
                         _context_id: context_id,
                         _node_id: effect_id,
-                        _node_gen: effect_gen,
                         inner: inner_for_ctx.clone(),
                         dependencies: deps_arc,
                     };
@@ -2095,30 +1935,27 @@ impl AsyncContext {
                     let deps = std::mem::take(&mut *deps_for_extract.lock());
                     {
                         let mut inner = inner_for_ctx.lock();
-                        if inner.generation(effect_id) == effect_gen {
-                            AsyncContext::update_effect_dependencies(&mut inner, effect_id, &deps);
-                            inner.recycle_deps(deps_for_extract, deps);
-                            if let Some(AsyncNode::Effect(e)) = inner.get_node_mut(effect_id) {
-                                e.cleanup = cleanup;
+                        AsyncContext::update_effect_dependencies(&mut inner, effect_id, &deps);
+                        inner.recycle_deps(deps_for_extract, deps);
+                        if let Some(AsyncNode::Effect(e)) = inner.get_node_mut(effect_id) {
+                            let other = std::mem::replace(&mut e.cleanup, cleanup);
+                            drop(inner);
+                            // A run that its abort did not stop left it.
+                            if let Some(other) = other {
+                                other();
                             }
                         } else {
-                            inner.recycle_deps(deps_for_extract, deps);
-                            // The effect was disposed (and its id possibly
-                            // recycled) while this run was in-flight. Never write
-                            // cleanup/edges into the aliased node; instead run
-                            // THIS run's own cleanup so its side effects are
-                            // still undone rather than leaked (#lzasyncdispose2).
+                            // The effect was disposed while this run was
+                            // in-flight. Run THIS run's own cleanup so its side
+                            // effects are still undone rather than leaked
+                            // (#lzasyncdispose2).
                             drop(inner);
-                            if let Some(cleanup) = cleanup {
-                                cleanup();
-                            }
+                            end_effect(fn_arc, cleanup);
                         }
                     }
                 });
                 let mut inner = self.inner.lock();
-                if inner.generation(effect_id) == effect_gen
-                    && let Some(AsyncNode::Effect(e)) = inner.get_node_mut(effect_id)
-                {
+                if let Some(AsyncNode::Effect(e)) = inner.get_node_mut(effect_id) {
                     e.in_flight = Some(join);
                 }
             }
@@ -2145,8 +1982,9 @@ impl AsyncContext {
                 _ => {}
             }
         }
+        let live = Self::live_ids(inner, new_deps);
         if let Some(AsyncNode::Effect(e)) = inner.get_node_mut(effect_id) {
-            e.dependencies = new_deps.iter().copied().collect();
+            e.dependencies = live;
         }
         for new_id in new_deps {
             match inner.get_node_mut(*new_id) {
@@ -2313,26 +2151,6 @@ mod tests {
     }
 
     #[test]
-    fn dispose_bumps_the_generation_before_recycling_the_id() {
-        // The generation bump is what stops a surviving in-flight task from
-        // writing into whatever node later reuses the id.
-        let rt = Runtime::new().unwrap();
-        let _guard = rt.enter();
-        let ctx = AsyncContext::new();
-        let cell = ctx.source(1i64);
-        let id = cell.id;
-        let before = ctx.inner.lock().generation(id);
-
-        ctx.dispose_cell(&cell);
-        let after = ctx.inner.lock().generation(id);
-        assert_eq!(after, before + 1, "generation must advance on disposal");
-        assert!(
-            ctx.inner.lock().free_ids.contains(&id.0),
-            "the id must be recycled after the bump, not before"
-        );
-    }
-
-    #[test]
     fn dispose_detaches_both_directions_and_is_kind_checked() {
         let rt = Runtime::new().unwrap();
         let _guard = rt.enter();
@@ -2351,11 +2169,7 @@ mod tests {
         assert_eq!(ctx.dependency_count(&derived), 0);
         // Idempotent, and kind-checked against a recycled id.
         ctx.dispose_slot(&derived);
-        let stale = AsyncSource::<i64> {
-            id: derived.id,
-            generation: derived.generation,
-            _marker: std::marker::PhantomData,
-        };
+        let stale = AsyncSource::<i64>::from_id(derived.id);
         ctx.dispose_cell(&stale);
     }
 
@@ -2367,10 +2181,11 @@ mod tests {
 
         let successor = ctx.source(2i64);
         assert_eq!(
-            successor.id, stale.id,
+            successor.id.index(),
+            stale.id.index(),
             "the test requires recycled-id reuse"
         );
-        assert_ne!(successor.generation, stale.generation);
+        assert_ne!(successor, stale);
 
         ctx.dispose_cell(&stale);
         ctx.set(&successor, 3);
@@ -2443,8 +2258,7 @@ mod tests {
         let id;
         {
             let mut inner = ctx.inner.lock();
-            id = inner.alloc_id();
-            inner.insert_node(id, AsyncNode::Computed(make_slot_node(0)));
+            id = inner.nodes.insert(AsyncNode::Computed(make_slot_node(0)));
         }
         let state = ctx.get_slot_state(id);
         assert!(matches!(state, AsyncSlotStateView::Empty));
@@ -2554,16 +2368,14 @@ mod tests {
     }
 
     #[test]
-    fn clear_aborts_in_flight() {
+    fn invalidate_returns_what_is_in_flight() {
         let rt = Runtime::new().unwrap();
         let handle = rt.spawn(async { std::future::pending::<()>().await });
         let mut node = make_slot_node(0);
         node.transition_to_computing(handle);
-        let old_handle = node.clear();
-        assert!(old_handle.is_some());
-        old_handle.unwrap().abort();
+        let result = node.invalidate();
+        assert!(matches!(result, InvalidationResult::HadInFlight(_)));
         assert!(matches!(node.state, AsyncSlotState::Empty));
-        assert!(node.value.is_none());
         assert_eq!(node.revision, 1);
     }
 
@@ -2896,46 +2708,6 @@ mod tests {
         );
     }
 
-    // #lzasyncdispose2: disposing an effect bumps the per-index generation and
-    // recycles the SlotId; the next allocation reuses the id but sees the
-    // bumped generation, which is what lets an in-flight stale run detect that
-    // it no longer owns the node.
-    #[tokio::test]
-    async fn dispose_bumps_generation_then_id_recycles_fresh() {
-        let ctx = Arc::new(AsyncContext::new());
-        let cell = ctx.source(1i32);
-        let effect_a = ctx.effect_async(move |c| {
-            let _v = c.get(&cell);
-            async move { None::<fn()> }
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        let a_id = effect_a.id;
-        let g0 = ctx.inner.lock().generation(a_id);
-
-        // Allocate B's dependency BEFORE dispose so the recycled id goes to the
-        // effect (free_ids LIFO), not to this cell.
-        let cell_b = ctx.source(2i32);
-        ctx.dispose_async_effect(&effect_a);
-        let g1 = ctx.inner.lock().generation(a_id);
-        assert_eq!(g1, g0 + 1, "dispose must bump the node generation");
-
-        // Reuse the recycled id with a fresh effect; the bumped generation
-        // sticks so any task still holding `g0` can detect the reuse.
-        let effect_b = ctx.effect_async(move |c| {
-            let _v = c.get(&cell_b);
-            async move { None::<fn()> }
-        });
-        assert_eq!(
-            effect_b.id, a_id,
-            "free_ids LIFO should recycle A's id for B"
-        );
-        assert_eq!(
-            ctx.inner.lock().generation(effect_b.id),
-            g1,
-            "recycled node keeps the bumped generation",
-        );
-    }
-
     // #lzasyncdispose2: a run still in-flight after its effect was disposed (and
     // its id recycled to a NEW effect) must not write its edges/cleanup into the
     // aliased node. `dispose`'s `abort()` is the first defense; this guards the
@@ -2957,11 +2729,9 @@ mod tests {
         // Each lock is its own statement so the (non-reentrant) guards do not
         // overlap.
         let ctx_id = ctx.inner.lock().context_id;
-        let a_gen = ctx.inner.lock().generation(a_id);
         let stale_ctx = AsyncComputeContext {
             _context_id: ctx_id,
             _node_id: a_id,
-            _node_gen: a_gen,
             inner: ctx.inner.clone(),
             dependencies: Arc::new(Mutex::new(HashSet::new())),
         };
@@ -2976,7 +2746,8 @@ mod tests {
         });
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert_eq!(
-            effect_b.id, a_id,
+            effect_b.id.index(),
+            a_id.index(),
             "B must reuse A's recycled id for the test"
         );
 
@@ -2985,7 +2756,7 @@ mod tests {
         let _ = stale_ctx.get(&cell);
 
         let inner = ctx.inner.lock();
-        match inner.get_node(a_id) {
+        match inner.get_node(effect_b.id) {
             Some(AsyncNode::Effect(e)) => {
                 assert!(
                     e.dependencies.contains(&cell_b.id),
@@ -3000,7 +2771,7 @@ mod tests {
         }
         if let Some(AsyncNode::Source(c)) = inner.get_node(cell.id) {
             assert!(
-                !c.dependents.contains(&a_id),
+                !c.dependents.contains(&a_id) && !c.dependents.contains(&effect_b.id),
                 "`cell` must not gain a phantom dependent via the stale write",
             );
         }

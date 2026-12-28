@@ -243,7 +243,8 @@ pub fn same_raw_node_id<G: ReactiveGraph>(left: Ref<G>, right: Ref<G>) -> bool {
         Ref::Slot(h) => h.node_id(),
         Ref::Effect(h) => h.node_id(),
     };
-    left == right
+    // An id names one node, so `==` tells the two apart. `Debug` shows the slot.
+    format!("{left:?}") == format!("{right:?}")
 }
 
 /// Canonical fixture spelling for a handle's node kind.

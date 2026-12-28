@@ -320,7 +320,7 @@ impl<'a, Schema> TypedContextRef<'a, Schema> {
     /// tracked ref registers against its node, an untracked one against the
     /// no-op [`SlotId::DETACHED`] sentinel.
     fn ops(&self) -> Compute<'_> {
-        Compute::new(self.inner, self.track.unwrap_or(SlotId::DETACHED), 0)
+        Compute::new(self.inner, self.track.unwrap_or(SlotId::DETACHED))
     }
 
     pub fn raw(&self) -> &'a Context {

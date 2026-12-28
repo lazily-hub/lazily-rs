@@ -53,10 +53,11 @@ pub struct Context {
 | `effect.dispose(&ctx)` | Dispose an effect, unsubscribe dependencies, and run cleanup |
 | `effect.is_active(&ctx)` | Check whether an effect is still registered |
 
-`Context` stores nodes in a slot-id-indexed `Vec<Option<Node>>` rather than a
-hash map. `SlotId` values are allocated sequentially; effect disposal returns the
-ID to a free list for reuse, preventing unbounded `Vec` growth from transient
-effects while keeping lookups contiguous and hash-free.
+`Context` stores nodes in an arena, a `Vec` of places indexed by the slot of the
+id, rather than a hash map. Slots are allocated sequentially; the disposal of a
+node returns its slot to a free list for reuse, preventing unbounded growth from
+transient nodes while keeping lookups contiguous and hash-free. The id of the
+next node in that slot is another one (see [SlotId](#slotid)).
 
 Dependency and dependent edges use `SmallVec<[SlotId; 4]>` rather than `HashSet<SlotId>`.
 For the typical 1-3 dependency fan-out, SmallVec stores edges inline without heap
@@ -184,7 +185,8 @@ struct EffectNode {
 - **Cleanup:** Returning a cleanup closure runs it before the next rerun and on disposal
 - **Panics (`Context`, `ThreadSafeContext`):** A panic of an effect, of its cleanup, or of a computed it reads leaves the `set`, `batch` or `effect` call that ran it. When it is caught, the effects that were still waiting run with the next write, and the one that panicked stays subscribed. An effect or computed that caught the panic of a computed runs again when that computed has a value, also when it is the value from before the panic. In a `Context` an effect that caught one runs with the next write that reaches it, and once for that write. When a batch callback panics, its writes still count, and its panic wins over one of an effect. In a `ThreadSafeContext` the panic leaves the call on the thread that runs the effects, which may not be the thread that wrote
 - **Panics in a teardown scope (all contexts):** A scope that drops disposes all its nodes, also when a cleanup panics. The first panic leaves the drop when all are gone. When the scope drops because its block panics, the panic of the block goes on and those of the cleanups are discarded
-- **Disposal:** `effect.dispose(&ctx)` unsubscribes from dependencies, removes pending scheduled work, and prevents future reruns
+- **Disposal:** `effect.dispose(&ctx)` unsubscribes from dependencies, removes pending scheduled work, and prevents future reruns. It then drops what the effect captured, and runs the cleanup last. The cleanup also runs when one of those drops panics; the panic then leaves the call
+- **Drops (all contexts):** A value or closure that a context gives up is dropped when no lock or borrow of the context is held, so its `Drop` may read, write and dispose in that context. This holds for the disposal of a node and for a value that a write, clear or recompute replaces
 
 ### Signal
 
@@ -390,9 +392,18 @@ the batch must continue to see the pre-batch cached value.
 Unique identifier for reactive nodes. Lightweight `Copy` type wrapping a `u64`.
 
 ```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SlotId(u64);
 ```
+
+The high half is the slot, the low half the generation: how many nodes had the
+slot before. An id thus names one node for good, and `Debug` shows its slot.
+After the disposal of its node an id finds nothing, whatever has the slot by
+then. That holds wherever an id is kept: in a handle, a teardown scope, an edge,
+a batch, the queue of effects, or a run that is still going on. A scope does not
+dispose the node that took the slot of a member; `get` and `set` through a stale
+handle panic; a stale disposal does nothing. A slot whose generations are used up
+is not used again.
 
 Both `Computed<T>` and `Source<T>` wrap a `SlotId` with `PhantomData<T>` for type safety.
 
@@ -1263,7 +1274,7 @@ Integration tests live in `tests/async_integration.rs` and are gated behind
 - **Batching:** Multiple writes can share one invalidation/effect flush boundary
 - **Zero mandatory runtime dependencies:** The default library surface uses only the Rust standard library and `smallvec`; Tokio is optional and Criterion is dev-only for benchmarks
 - **Single-threaded fast path:** `Context` uses a single `RefCell<ContextInner>` with no mutex overhead and no `unsafe` code
-- **Contiguous local storage:** Both `Context` and `ThreadSafeContext` index nodes directly by `SlotId` in a `Vec<Option<Node>>` to avoid hash-map lookup and churn; slot IDs are reused via a free list to prevent unbounded growth from transient effects
+- **Contiguous local storage:** Both `Context` and `ThreadSafeContext` index nodes directly by the slot of their `SlotId` to avoid hash-map lookup and churn; slots are reused via a free list to prevent unbounded growth from transient effects
 - **Explicit thread-safe path:** `ThreadSafeContext` uses a context-level lock and `Send + Sync` bounds for shared reactive graphs
 - **Performance tracking:** Criterion benchmarks cover both `Context` and `ThreadSafeContext` for cached reads, cold first access, dependency fan-out, memo equality suppression, effect flushing, and batch storms; `ThreadSafeContext` also tracks a 1/2/4/8/16-worker contention matrix that separates hot shared-slot writes, independent per-worker slots, read-mostly waiters, and batched write bursts.
 - **Benchmark instrumentation:** The optional `instrumentation` feature exposes lightweight counters for recompute starts, duplicate speculative thread-safe computes, dependency edge churn, effect queue depth, reactive node allocations, aggregate `ThreadSafeContext` lock wait/hold timing, and per-operation thread-safe lock attribution.

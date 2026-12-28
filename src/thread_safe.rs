@@ -58,15 +58,17 @@ type StateWriteGuard<'a> = parking_lot::RwLockWriteGuard<'a, ThreadSafeState>;
 #[cfg(feature = "instrumentation")]
 use std::time::Instant;
 
+use crate::arena::Arena;
 use crate::cell::{Computed, Source};
 use crate::context::DrainExhaustion;
 use crate::context::GraphNode;
+use crate::context::SlotId;
 use crate::context::{Read, Write};
-use crate::context::{SlotId, dispose_owned};
 use crate::effect::Effect;
 #[cfg(feature = "instrumentation")]
 use crate::instrumentation::ThreadSafeLockSite;
 use crate::merge::MergePolicy;
+use crate::teardown::{dispose_owned, end_effect};
 
 type ThreadSafeAny = dyn Any + Send + Sync;
 type ThreadSafeComputeFn = dyn Fn(&ThreadSafeContext) -> Box<ThreadSafeAny> + Send + Sync;
@@ -528,8 +530,8 @@ fn effect_yet_to_read(
             !frame.dependencies.contains(&dependency_id) || frame.first_read == Some(dependency_id);
         frame.node_id.filter(|_| unread)
     })?;
-    // Disposed while it runs, it may have left its id to a slot.
-    matches!(state.get_node(effect), Some(ThreadSafeNode::Effect(_))).then_some(effect)
+    // It may have been disposed while it runs.
+    state.nodes.contains(effect).then_some(effect)
 }
 
 fn push_batch_frame(context_id: ThreadSafeContextId) {
@@ -900,7 +902,9 @@ impl CellCachedReadStorage {
         }
     }
 
-    fn set_if_changed<T>(&self, new_value: T) -> bool
+    /// Returns whether the value changed, and the one before it, whose drop may
+    /// use the context. A `Copy` value has none.
+    fn set_if_changed<T>(&self, new_value: T) -> (bool, Option<Arc<ThreadSafeAny>>)
     where
         T: PartialEq + Send + Sync + 'static,
     {
@@ -910,10 +914,10 @@ impl CellCachedReadStorage {
                 // SAFETY: the caller checked `type_id == TypeId::of::<T>()`.
                 let old = unsafe { &*(&**value as *const ThreadSafeAny as *const T) };
                 if *old == new_value {
-                    return false;
+                    return (false, None);
                 }
-                *value = Arc::new(new_value);
-                true
+                let replaced = std::mem::replace(&mut *value, Arc::new(new_value));
+                (true, Some(replaced))
             }
             Self::Inline { seqlock, writer } => {
                 // Serialize compare+write so two concurrent `set_if_changed`
@@ -926,14 +930,14 @@ impl CellCachedReadStorage {
                 // write, so this read observes a stable even `seq`.
                 let old = unsafe { seqlock.read::<T>() }.expect("cell inline value never unset");
                 if old == new_value {
-                    return false;
+                    return (false, None);
                 }
                 let src = &new_value as *const T as *const u8;
                 // SAFETY: `new_value` is alive across the call; single-writer
                 // (writer Mutex held). The seqlock copies the bytes before
                 // `write` returns, so `new_value` may drop after.
                 unsafe { seqlock.write(Some(src)) };
-                true
+                (true, None)
             }
         }
     }
@@ -959,6 +963,29 @@ fn inline_spec_for<T: Copy + 'static>() -> Option<InlineSpec> {
         })
     } else {
         None
+    }
+}
+
+/// A value read from a [`ThreadSafeSlotFastPath`].
+///
+/// The reader may hold the last share of a value that was replaced meanwhile, and
+/// its drop may use the context. So it is dropped once the registry is unlocked.
+struct CachedRead<V> {
+    value: Option<V>,
+    /// Whether the value was fresh all the time.
+    fresh: bool,
+    _snapshot: Option<arc_swap::Guard<Option<Arc<Arc<ThreadSafeAny>>>>>,
+}
+
+impl<V> CachedRead<V> {
+    const STALE: Self = CachedRead {
+        value: None,
+        fresh: false,
+        _snapshot: None,
+    };
+
+    fn into_fresh(self) -> Option<V> {
+        self.value.filter(|_| self.fresh)
     }
 }
 
@@ -1026,14 +1053,15 @@ impl ThreadSafeSlotFastPath {
     /// the caller falls back to the locked node read. That is the right split:
     /// inline storage is only ever selected for small `Copy` values, which is
     /// exactly the case where `get` is cheaper than `get_arc` anyway.
-    fn read_fresh_arc<T>(&self) -> Option<Arc<T>>
+    fn read_fresh_arc<T>(&self) -> CachedRead<Arc<T>>
     where
         T: Send + Sync + 'static,
     {
         let cache_revision = self.cache_revision.load(Ordering::Acquire);
         if self.dirty.load(Ordering::Acquire) || self.force_recompute.load(Ordering::Acquire) {
-            return None;
+            return CachedRead::STALE;
         }
+        let mut held = None;
 
         let value = match &self.value {
             CachedReadStorage::Locked(lock) => lock.read().as_ref().map(|value| {
@@ -1043,7 +1071,7 @@ impl ThreadSafeSlotFastPath {
                     .expect("type mismatch in slot")
             }),
             CachedReadStorage::LockFree(swap) => {
-                let snapshot = swap.load();
+                let snapshot = held.insert(swap.load());
                 snapshot.as_ref().map(|outer| {
                     let value: &Arc<ThreadSafeAny> = outer;
                     assert!(self.type_id == TypeId::of::<T>(), "type mismatch in slot");
@@ -1054,23 +1082,18 @@ impl ThreadSafeSlotFastPath {
             }
             CachedReadStorage::Inline(_) => None,
         };
-        if self.cache_revision.load(Ordering::Acquire) != cache_revision
-            || self.dirty.load(Ordering::Acquire)
-            || self.force_recompute.load(Ordering::Acquire)
-        {
-            return None;
-        }
-        value
+        self.cached_read(value, cache_revision, held)
     }
 
-    fn read_fresh<T>(&self) -> Option<T>
+    fn read_fresh<T>(&self) -> CachedRead<T>
     where
         T: Clone + Send + Sync + 'static,
     {
         let cache_revision = self.cache_revision.load(Ordering::Acquire);
         if self.dirty.load(Ordering::Acquire) || self.force_recompute.load(Ordering::Acquire) {
-            return None;
+            return CachedRead::STALE;
         }
+        let mut held = None;
 
         // Read the published snapshot via the selected strategy (wait-free load
         // for LockFree, read lock for Locked, wait-free seqlock for Inline).
@@ -1081,7 +1104,7 @@ impl ThreadSafeSlotFastPath {
                 unsafe { &*(erased as *const ThreadSafeAny as *const T) }.clone()
             }),
             CachedReadStorage::LockFree(swap) => {
-                let snapshot = swap.load();
+                let snapshot = held.insert(swap.load());
                 snapshot.as_ref().map(|outer| {
                     let value: &Arc<ThreadSafeAny> = outer;
                     assert!(self.type_id == TypeId::of::<T>(), "type mismatch in slot");
@@ -1098,14 +1121,22 @@ impl ThreadSafeSlotFastPath {
                 unsafe { seqlock.read::<T>() }
             }
         };
-        if self.cache_revision.load(Ordering::Acquire) != cache_revision
-            || self.dirty.load(Ordering::Acquire)
-            || self.force_recompute.load(Ordering::Acquire)
-        {
-            return None;
-        }
+        self.cached_read(value, cache_revision, held)
+    }
 
-        value
+    /// `value` was read after `cache_revision`.
+    fn cached_read<V>(
+        &self,
+        value: Option<V>,
+        cache_revision: u64,
+        snapshot: Option<arc_swap::Guard<Option<Arc<Arc<ThreadSafeAny>>>>>,
+    ) -> CachedRead<V> {
+        CachedRead {
+            value,
+            fresh: self.cache_revision.load(Ordering::Acquire) == cache_revision
+                && !self.needs_refresh(),
+            _snapshot: snapshot,
+        }
     }
 
     fn needs_refresh(&self) -> bool {
@@ -1295,7 +1326,8 @@ impl ThreadSafeCellFastPath {
         self.value.get()
     }
 
-    fn set_if_changed<T>(&self, new_value: T) -> bool
+    /// See [`CellCachedReadStorage::set_if_changed`].
+    fn set_if_changed<T>(&self, new_value: T) -> (bool, Option<Arc<ThreadSafeAny>>)
     where
         T: PartialEq + Send + Sync + 'static,
     {
@@ -1484,7 +1516,11 @@ impl ThreadSafeInvalidationPlan {
         plan
     }
 
-    fn apply_locked(self, state: &mut ThreadSafeState) {
+    /// Returns the values it cleared, whose drop may use the context. The caller
+    /// drops them once the state is unlocked.
+    #[must_use]
+    fn apply_locked(self, state: &mut ThreadSafeState) -> Vec<Arc<ThreadSafeAny>> {
+        let mut cleared = Vec::new();
         let slot_clears = self.slot_clears.into_entries();
         let slot_marks = self.slot_marks.into_entries();
         let effect_schedules = self.effect_schedules.into_entries();
@@ -1494,7 +1530,7 @@ impl ThreadSafeInvalidationPlan {
             let Some(ThreadSafeNode::Computed(slot)) = state.get_node_mut(*id) else {
                 continue;
             };
-            slot.value = None;
+            cleared.extend(slot.value.take());
             slot.dirty = false;
             slot.force_recompute = false;
             slot.revision = slot.revision.wrapping_add(1);
@@ -1531,6 +1567,7 @@ impl ThreadSafeInvalidationPlan {
         for (id, force) in &effect_schedules {
             ThreadSafeContext::schedule_effect_locked(state, *id, *force);
         }
+        cleared
     }
 
     /// Drop every effect this plan would have scheduled, keeping the slot
@@ -1590,17 +1627,13 @@ where
     I: IntoIterator<Item = SlotId>,
 {
     let mut ids = ids.into_iter().collect::<Vec<_>>();
-    ids.sort_by_key(|id| id.0);
+    ids.sort_unstable();
     ids
 }
 
 #[derive(Default)]
 struct ThreadSafeState {
-    nodes: Vec<Option<ThreadSafeNode>>,
-    /// Per-slot occupant generation, bumped before an id is recycled.
-    generations: Vec<u64>,
-    next_id: u64,
-    free_ids: Vec<u64>,
+    nodes: Arena<ThreadSafeNode>,
     pending_effects: VecDeque<SlotId>,
     scheduled_effects: Vec<bool>,
     flushing_effects: bool,
@@ -1632,50 +1665,21 @@ struct ThreadSafeState {
 /// runs flat at re-entry depth 1, so the only structural exit is this bound.
 const DEFAULT_DRAIN_BUDGET: usize = 100_000;
 
-fn node_index(id: SlotId) -> Option<usize> {
-    usize::try_from(id.0).ok()
-}
-
 impl ThreadSafeState {
-    fn generation(&self, id: SlotId) -> u64 {
-        node_index(id)
-            .and_then(|index| self.generations.get(index))
-            .copied()
-            .unwrap_or(0)
-    }
-
-    fn generation_matches(&self, id: SlotId, generation: u64) -> bool {
-        self.generation(id) == generation
-    }
-
-    fn retire_id(&mut self, id: SlotId) {
-        if let Some(index) = node_index(id) {
-            self.generations[index] = self.generations[index].wrapping_add(1);
-        }
-        self.free_ids.push(id.0);
-    }
-
+    #[inline]
     fn get_node(&self, id: SlotId) -> Option<&ThreadSafeNode> {
-        self.nodes.get(node_index(id)?).and_then(|opt| opt.as_ref())
+        self.nodes.get(id)
     }
 
+    #[inline]
     fn get_node_mut(&mut self, id: SlotId) -> Option<&mut ThreadSafeNode> {
-        self.nodes
-            .get_mut(node_index(id)?)
-            .and_then(|opt| opt.as_mut())
+        self.nodes.get_mut(id)
     }
 
-    fn insert_node(&mut self, id: SlotId, node: ThreadSafeNode) {
-        let idx = node_index(id).expect("SlotId does not fit usize");
-        if idx >= self.nodes.len() {
-            self.nodes.resize_with(idx + 1, || None);
-        }
-        self.nodes[idx] = Some(node);
-    }
-
-    fn remove_node(&mut self, id: SlotId) -> Option<ThreadSafeNode> {
-        let idx = node_index(id).expect("SlotId does not fit usize");
-        self.nodes.get_mut(idx).and_then(|slot| slot.take())
+    fn insert_node(&mut self, node: ThreadSafeNode) -> SlotId {
+        #[cfg(feature = "instrumentation")]
+        self.instrumentation.record_node_allocation();
+        self.nodes.insert(node)
     }
 
     fn end_drain(&mut self) {
@@ -1699,7 +1703,7 @@ impl ThreadSafeState {
     }
 
     fn deschedule_effect(&mut self, id: SlotId) {
-        let idx = node_index(id).expect("SlotId does not fit usize");
+        let idx = id.index();
         if idx < self.scheduled_effects.len() {
             self.scheduled_effects[idx] = false;
         }
@@ -1707,12 +1711,14 @@ impl ThreadSafeState {
 
     /// Pop the next effect that is still actually scheduled, discarding
     /// tombstones left behind by `dispose_effect`. Mirrors
-    /// `Context::pop_scheduled_effect`; see that doc comment for why an entry
-    /// whose flag is clear is safe to drop even across id recycling.
+    /// `Context::pop_scheduled_effect`.
     fn pop_scheduled_effect(&mut self) -> Option<SlotId> {
         while let Some(id) = self.pending_effects.pop_front() {
-            let idx = node_index(id).expect("SlotId does not fit usize");
-            if idx < self.scheduled_effects.len() && self.scheduled_effects[idx] {
+            let idx = id.index();
+            if self.nodes.contains(id)
+                && idx < self.scheduled_effects.len()
+                && self.scheduled_effects[idx]
+            {
                 self.scheduled_effects[idx] = false;
                 return Some(id);
             }
@@ -1722,16 +1728,15 @@ impl ThreadSafeState {
 
     #[cfg(test)]
     fn is_effect_scheduled(&self, id: SlotId) -> bool {
-        let idx = node_index(id).expect("SlotId does not fit usize");
+        let idx = id.index();
         idx < self.scheduled_effects.len() && self.scheduled_effects[idx]
     }
 
     fn fill_dependent_scratch(&mut self, id: SlotId) {
         self.dependent_scratch.clear();
-        let idx = node_index(id).expect("SlotId does not fit usize");
         // A promoted edge list is not contiguous, so materialise rather than
         // borrow a slice.
-        let deps: Vec<SlotId> = match self.nodes.get(idx).and_then(|opt| opt.as_ref()) {
+        let deps: Vec<SlotId> = match self.get_node(id) {
             Some(ThreadSafeNode::Computed(slot)) => slot.dependents.to_vec(),
             Some(ThreadSafeNode::Source(cell)) => cell.dependents.to_vec(),
             _ => return,
@@ -1751,10 +1756,35 @@ struct EffectRunEvents {
     read_panicked: bool,
 }
 
+/// The fast paths of the live nodes of one kind, by the place of the node. Each
+/// is beside the id it belongs to, so an old id finds nothing here either.
+struct FastPaths<P>(Vec<Option<(SlotId, Arc<P>)>>);
+
+impl<P> FastPaths<P> {
+    fn get(&self, id: SlotId) -> Option<&Arc<P>> {
+        let (owner, fast_path) = self.0.get(id.index())?.as_ref()?;
+        (*owner == id).then_some(fast_path)
+    }
+
+    fn insert(&mut self, id: SlotId, fast_path: Arc<P>) {
+        if id.index() >= self.0.len() {
+            self.0.resize_with(id.index() + 1, || None);
+        }
+        self.0[id.index()] = Some((id, fast_path));
+    }
+
+    /// The node of `id` is disposed, and still has a share of its fast path.
+    fn remove(&mut self, id: SlotId) {
+        if let Some(entry) = self.0.get_mut(id.index()) {
+            *entry = None;
+        }
+    }
+}
+
 struct ThreadSafeInner {
     state: StateRwLock<ThreadSafeState>,
-    slot_fast_paths: RwLock<Vec<Option<Arc<ThreadSafeSlotFastPath>>>>,
-    cell_fast_paths: RwLock<Vec<Option<Arc<ThreadSafeCellFastPath>>>>,
+    slot_fast_paths: RwLock<FastPaths<ThreadSafeSlotFastPath>>,
+    cell_fast_paths: RwLock<FastPaths<ThreadSafeCellFastPath>>,
     read_strategy: ReadStrategy,
     batch_depth: AtomicUsize,
     active_callbacks: AtomicUsize,
@@ -1768,8 +1798,8 @@ impl Default for ThreadSafeInner {
     fn default() -> Self {
         Self {
             state: StateRwLock::new(ThreadSafeState::default()),
-            slot_fast_paths: RwLock::new(Vec::new()),
-            cell_fast_paths: RwLock::new(Vec::new()),
+            slot_fast_paths: RwLock::new(FastPaths(Vec::new())),
+            cell_fast_paths: RwLock::new(FastPaths(Vec::new())),
             read_strategy: ReadStrategy::default(),
             batch_depth: AtomicUsize::new(0),
             active_callbacks: AtomicUsize::new(0),
@@ -1942,10 +1972,9 @@ impl<T> Copy for ThreadSafeSignalHandle<T> {}
 /// owns its state directly and so its scope must borrow; the two shapes differ
 /// because the ownership models differ, not by oversight.
 ///
-/// Records only ids and reads each node's kind from the graph at teardown.
-///
-/// A cleanup that panics does not stop the teardown, as in a
-/// [`TeardownScope`](crate::TeardownScope).
+/// Records only ids and reads each node's kind from the graph at teardown. As in
+/// a [`TeardownScope`](crate::TeardownScope), a member that is gone by then stays
+/// out of it, and a cleanup that panics does not stop it.
 pub struct ThreadSafeTeardownScope {
     ctx: ThreadSafeContext,
     owned: Mutex<Vec<SlotId>>,
@@ -2067,14 +2096,12 @@ enum EffectStage {
 struct EffectRunGuard<'a> {
     ctx: &'a ThreadSafeContext,
     id: SlotId,
-    generation: u64,
     stage: EffectStage,
 }
 
 impl Drop for EffectRunGuard<'_> {
     fn drop(&mut self) {
-        self.ctx
-            .effect_panicked(self.id, self.generation, self.stage);
+        self.ctx.effect_panicked(self.id, self.stage);
     }
 }
 
@@ -2193,63 +2220,28 @@ impl ThreadSafeContext {
             .record_lock_hold(site, std::time::Duration::ZERO);
     }
 
-    fn alloc_id(&self) -> SlotId {
-        let mut state = self.lock_state();
-        let slot_id = match state.free_ids.pop() {
-            Some(id) => SlotId(id),
-            None => {
-                let id = SlotId(state.next_id);
-                state.next_id += 1;
-                id
-            }
-        };
-        #[cfg(feature = "instrumentation")]
-        {
-            state.instrumentation.record_node_allocation();
-        }
-        let index = node_index(slot_id).expect("SlotId does not fit usize");
-        if state.generations.len() <= index {
-            state.generations.resize(index + 1, 0);
-        }
-        slot_id
-    }
-
-    fn generation(&self, id: SlotId) -> u64 {
-        self.read_state().generation(id)
-    }
-
     fn slot_fast_path(&self, id: SlotId) -> Option<Arc<ThreadSafeSlotFastPath>> {
-        self.inner
-            .slot_fast_paths
-            .read()
-            .get(node_index(id)?)
-            .and_then(|opt| opt.as_ref().cloned())
+        self.inner.slot_fast_paths.read().get(id).cloned()
     }
 
     fn cell_fast_path(&self, id: SlotId) -> Option<Arc<ThreadSafeCellFastPath>> {
-        self.inner
-            .cell_fast_paths
-            .read()
-            .get(node_index(id)?)
-            .and_then(|opt| opt.as_ref().cloned())
+        self.inner.cell_fast_paths.read().get(id).cloned()
     }
 
     fn try_read_fresh_slot_fast_path<T>(&self, id: SlotId) -> Option<T>
     where
         T: Clone + Send + Sync + 'static,
     {
-        let idx = node_index(id)?;
         // Hold the `slot_fast_paths` read guard across `read_fresh` instead of
         // cloning the `Arc` (refcount inc/dec) per cached read. `read_fresh`
         // takes `&self` and only touches the fast path's own value storage /
-        // atomics, never re-entering `slot_fast_paths`; the only writer of that
-        // registry is slot creation (never nested with the value lock), so the
-        // overlapping read locks cannot deadlock.
+        // atomics, never re-entering `slot_fast_paths`; the only writers of that
+        // registry are slot creation and disposal (never nested with the value
+        // lock), so the overlapping read locks cannot deadlock.
         let guard = self.inner.slot_fast_paths.read();
-        guard
-            .get(idx)
-            .and_then(|opt| opt.as_ref())
-            .and_then(|fast_path| fast_path.read_fresh())
+        let read = guard.get(id)?.read_fresh();
+        drop(guard);
+        read.into_fresh()
     }
 
     /// `try_read_fresh_slot_fast_path` for [`Self::get_arc`] (`#lzrsgetarc`).
@@ -2258,12 +2250,10 @@ impl ThreadSafeContext {
     where
         T: Send + Sync + 'static,
     {
-        let idx = node_index(id)?;
         let guard = self.inner.slot_fast_paths.read();
-        guard
-            .get(idx)
-            .and_then(|opt| opt.as_ref())
-            .and_then(|fast_path| fast_path.read_fresh_arc())
+        let read = guard.get(id)?.read_fresh_arc();
+        drop(guard);
+        read.into_fresh()
     }
 
     fn slot_recompute_in_flight(&self, id: SlotId) -> bool {
@@ -2345,7 +2335,10 @@ impl ThreadSafeContext {
             state.get_node(dependency_id),
             Some(ThreadSafeNode::Computed(_))
         );
-        let dependent_kind = Self::dependent_kind_locked(&state, dependent_id);
+        // A reader may be disposed while it runs. An edge to it would stay.
+        let Some(dependent_kind) = Self::dependent_kind_locked(&state, dependent_id) else {
+            return;
+        };
         if let Some(node) = state.get_node_mut(dependency_id) {
             match node {
                 ThreadSafeNode::Computed(slot) => {
@@ -2385,25 +2378,11 @@ impl ThreadSafeContext {
                 ThreadSafeNode::Source(_) => {}
             }
         }
-        if let Some(dependent_kind) = dependent_kind {
-            Self::insert_dependent_sidecar_locked(
-                &state,
-                dependency_id,
-                dependent_id,
-                dependent_kind,
-            );
-        }
+        Self::insert_dependent_sidecar_locked(&state, dependency_id, dependent_id, dependent_kind);
         #[cfg(feature = "instrumentation")]
         if edge_added {
             state.instrumentation.record_dependency_edge_added();
         }
-    }
-
-    fn remove_dependent_edge(&self, dependency_id: SlotId, dependent_id: SlotId) {
-        #[cfg(feature = "instrumentation")]
-        let _lock_site = push_thread_safe_lock_site(ThreadSafeLockSite::DependencyEdge);
-        let mut state = self.lock_state();
-        Self::remove_dependent_edge_locked(&mut state, dependency_id, dependent_id);
     }
 
     fn remove_stale_dependencies_locked(
@@ -2553,7 +2532,6 @@ impl ThreadSafeContext {
         T: Send + Sync + 'static,
         F: Fn(&ThreadSafeContext) -> T + Send + Sync + 'static,
     {
-        let id = self.alloc_id();
         let compute: Arc<ThreadSafeComputeFn> =
             Arc::new(move |ctx: &ThreadSafeContext| Box::new(compute(ctx)));
         let fast_path = Arc::new(ThreadSafeSlotFastPath::new(
@@ -2574,15 +2552,13 @@ impl ThreadSafeContext {
             failed: false,
             revision: 0,
         };
-        let mut slot_fast_paths = self.inner.slot_fast_paths.write();
-        let idx = node_index(id).expect("SlotId does not fit usize");
-        if idx >= slot_fast_paths.len() {
-            slot_fast_paths.resize_with(idx + 1, || None);
-        }
-        slot_fast_paths[idx] = Some(fast_path);
-        self.lock_state()
-            .insert_node(id, ThreadSafeNode::Computed(node));
-        Computed::from_id_generation(id, self.generation(id))
+        // Until it has its fast path, no other thread may use the id.
+        let mut registry = self.inner.slot_fast_paths.write();
+        let id = self
+            .lock_state()
+            .insert_node(ThreadSafeNode::Computed(node));
+        registry.insert(id, fast_path);
+        Computed::from_id(id)
     }
 
     /// Read the current value of a cell — a [`Computed`] or a [`Source`]
@@ -2958,6 +2934,8 @@ impl ThreadSafeContext {
         let new_dependencies = _tracking.finish();
         let result = Arc::<ThreadSafeAny>::from(result);
 
+        // Its drop may use the context, so it outlives the lock.
+        let _replaced;
         {
             #[cfg(feature = "instrumentation")]
             let _lock_site = push_thread_safe_lock_site(ThreadSafeLockSite::Publish);
@@ -3019,7 +2997,7 @@ impl ThreadSafeContext {
                     if unchanged {
                         (publish_fast_path, false, false, false)
                     } else {
-                        slot.value = Some(Arc::clone(&result));
+                        _replaced = slot.value.replace(Arc::clone(&result));
                         publish_fast_path.store_value(Some(result));
                         (publish_fast_path, false, changed, changed)
                     }
@@ -3067,25 +3045,23 @@ impl ThreadSafeContext {
     where
         T: PartialEq + Send + Sync + 'static,
     {
-        let id = self.alloc_id();
-        let fast_path = Arc::new(ThreadSafeCellFastPath::new(
-            value,
-            self.inner.read_strategy,
-            None,
-        ));
+        self.source_inline(value, None)
+    }
+
+    fn source_inline<T>(&self, value: T, inline: Option<InlineSpec>) -> Source<T>
+    where
+        T: Send + Sync + 'static,
+    {
+        let fast_path = ThreadSafeCellFastPath::new(value, self.inner.read_strategy, inline);
+        let fast_path = Arc::new(fast_path);
         let node = ThreadSafeSourceNode {
             dependents: HybridSet::default(),
             fast_path: Arc::clone(&fast_path),
         };
-        let mut cell_fast_paths = self.inner.cell_fast_paths.write();
-        let idx = node_index(id).expect("SlotId does not fit usize");
-        if idx >= cell_fast_paths.len() {
-            cell_fast_paths.resize_with(idx + 1, || None);
-        }
-        cell_fast_paths[idx] = Some(fast_path);
-        self.lock_state()
-            .insert_node(id, ThreadSafeNode::Source(node));
-        Source::from_id_generation(id, self.generation(id))
+        let mut registry = self.inner.cell_fast_paths.write();
+        let id = self.lock_state().insert_node(ThreadSafeNode::Source(node));
+        registry.insert(id, fast_path);
+        Source::from_id(id)
     }
 
     /// Compatibility constructor for the pre-Cell-kernel API.
@@ -3113,25 +3089,7 @@ impl ThreadSafeContext {
     where
         T: Copy + PartialEq + Send + Sync + 'static,
     {
-        let id = self.alloc_id();
-        let fast_path = Arc::new(ThreadSafeCellFastPath::new(
-            value,
-            self.inner.read_strategy,
-            inline_spec_for::<T>(),
-        ));
-        let node = ThreadSafeSourceNode {
-            dependents: HybridSet::default(),
-            fast_path: Arc::clone(&fast_path),
-        };
-        let mut cell_fast_paths = self.inner.cell_fast_paths.write();
-        let idx = node_index(id).expect("SlotId does not fit usize");
-        if idx >= cell_fast_paths.len() {
-            cell_fast_paths.resize_with(idx + 1, || None);
-        }
-        cell_fast_paths[idx] = Some(fast_path);
-        self.lock_state()
-            .insert_node(id, ThreadSafeNode::Source(node));
-        Source::from_id_generation(id, self.generation(id))
+        self.source_inline(value, inline_spec_for::<T>())
     }
 
     /// Compatibility constructor for the pre-Cell-kernel API.
@@ -3187,7 +3145,9 @@ impl ThreadSafeContext {
         let fast_path = self
             .cell_fast_path(handle.id)
             .unwrap_or_else(|| panic!("set on non-cell id"));
-        if !fast_path.set_if_changed(new_value) {
+        // The drop of the old value may use the context.
+        let (changed, replaced) = fast_path.set_if_changed(new_value);
+        if !changed {
             return;
         }
 
@@ -3196,6 +3156,7 @@ impl ThreadSafeContext {
         }
 
         let should_flush = self.invalidate_changed_cell_locked(handle.id);
+        drop(replaced);
 
         if should_flush {
             self.flush_effects();
@@ -3319,7 +3280,7 @@ impl ThreadSafeContext {
     }
 
     fn flush_batched_invalidations(&self) {
-        {
+        let cleared = {
             #[cfg(feature = "instrumentation")]
             let _lock_site = push_thread_safe_lock_site(ThreadSafeLockSite::SetCellInvalidation);
             let mut state = self.lock_state();
@@ -3346,8 +3307,9 @@ impl ThreadSafeContext {
                 clear_roots.extend(deps.iter().copied());
             }
             clear_roots.extend(slots.iter().copied());
-            self.clear_frontier_locked(&mut state, clear_roots);
-        }
+            self.clear_frontier_locked(&mut state, clear_roots)
+        };
+        drop(cleared);
         self.flush_effects();
     }
 
@@ -3363,56 +3325,46 @@ impl ThreadSafeContext {
         F: Fn(&ThreadSafeContext) -> R + Send + Sync + 'static,
         R: ThreadSafeEffectCallbackResult + 'static,
     {
-        let id = self.alloc_id();
         let node = ThreadSafeEffectNode {
             run: Arc::new(move |ctx| run(ctx).into_thread_safe_cleanup()),
             dependencies: HybridSet::default(),
             cleanup: None,
             force_run: true,
         };
-        self.lock_state()
-            .insert_node(id, ThreadSafeNode::Effect(node));
-        let handle = Effect::new_generation(id, self.generation(id));
-        self.schedule_effect(id, false);
+        let id = {
+            let mut state = self.lock_state();
+            let id = state.insert_node(ThreadSafeNode::Effect(node));
+            Self::schedule_effect_locked(&mut state, id, false);
+            id
+        };
         self.flush_effects();
-        handle
+        Effect::from_id(id)
     }
 
     /// Dispose an effect by handle.
     pub fn dispose_effect(&self, handle: &Effect) {
-        let (dependencies, cleanup) = {
+        let torn_down = {
             let mut state = self.lock_state();
-            // Check the kind BEFORE descheduling or removing: a stale effect
-            // handle whose id has been recycled must not tear down the source
-            // or computed node that now owns that id. `dispose_slot` and
-            // `dispose_cell` enforce the same stale-handle fence.
-            if !state.generation_matches(handle.id, handle.generation)
-                || !matches!(state.get_node(handle.id), Some(ThreadSafeNode::Effect(_)))
-            {
+            let removed = state
+                .nodes
+                .remove_if(handle.id, |node| matches!(node, ThreadSafeNode::Effect(_)));
+            let Some(ThreadSafeNode::Effect(effect)) = removed else {
                 return;
-            }
+            };
             // #lzspecedgeindex: deschedule in O(1) and leave any queue entry as
             // a tombstone rather than scanning `pending_effects` for it. Mass
             // teardown during a flush disposes W effects while the queue still
             // holds W of them, making the scan O(W^2) overall.
-            // `pop_scheduled_effect` discards the tombstone, which is what
-            // keeps a recycled id from triggering a spurious run.
+            // `pop_scheduled_effect` discards the tombstone.
             #[cfg(naive_dispose_scan)]
             state.pending_effects.retain(|queued| *queued != handle.id);
             state.deschedule_effect(handle.id);
-            let Some(ThreadSafeNode::Effect(effect)) = state.remove_node(handle.id) else {
-                return;
-            };
-            state.retire_id(handle.id);
-            (effect.dependencies, effect.cleanup)
+            for dependency_id in effect.dependencies.iter() {
+                Self::remove_dependent_edge_locked(&mut state, dependency_id, handle.id);
+            }
+            effect
         };
-
-        for dependency_id in dependencies.iter() {
-            self.remove_dependent_edge(dependency_id, handle.id);
-        }
-        if let Some(cleanup) = cleanup {
-            cleanup();
-        }
+        end_effect(torn_down.run, torn_down.cleanup);
     }
 
     /// How many nodes currently depend on `node` — the size of its reverse edge
@@ -3461,9 +3413,9 @@ impl ThreadSafeContext {
                 force_recompute: true,
             })
             .collect();
-        ThreadSafeInvalidationPlan::from_roots_locked(state, roots)
-            .without_effect_schedules()
-            .apply_locked(state);
+        let plan = ThreadSafeInvalidationPlan::from_roots_locked(state, roots);
+        let cleared = plan.without_effect_schedules().apply_locked(state);
+        debug_assert!(cleared.is_empty(), "marking clears no value");
     }
 
     /// Tear down a derived slot on the shared graph: detach both edge
@@ -3483,10 +3435,8 @@ impl ThreadSafeContext {
     /// order slot creation already uses. Taking them the other way round would
     /// invert that order and can deadlock.
     ///
-    /// Clearing the fast-path registry entry is load-bearing, not tidy-up: the
-    /// registry is an index-keyed side table, so a stale entry would alias onto
-    /// whatever node next claims the recycled id — exactly the owner-keyed
-    /// aliasing `recycled_id_inherits_nothing.json` pins.
+    /// The registry is an index-keyed side table. Its entry is cleared, because it
+    /// has a share of the compute closure.
     ///
     /// Same caveat as [`Context::dispose_slot`](crate::Context::dispose_slot):
     /// callers must ensure nothing still reads the slot in a live compute.
@@ -3494,14 +3444,10 @@ impl ThreadSafeContext {
         let torn_down = {
             let mut registry = self.inner.slot_fast_paths.write();
             let mut state = self.lock_state();
-            // Check the kind BEFORE removing: a stale handle whose id has been
-            // recycled must not tear down whatever now owns it.
-            if !state.generation_matches(handle.id, handle.generation)
-                || !matches!(state.get_node(handle.id), Some(ThreadSafeNode::Computed(_)))
-            {
-                return;
-            }
-            let Some(ThreadSafeNode::Computed(slot)) = state.remove_node(handle.id) else {
+            let removed = state.nodes.remove_if(handle.id, |node| {
+                matches!(node, ThreadSafeNode::Computed(_))
+            });
+            let Some(ThreadSafeNode::Computed(slot)) = removed else {
                 return;
             };
             for dependency_id in slot.dependencies.iter() {
@@ -3511,12 +3457,7 @@ impl ThreadSafeContext {
                 Self::remove_parent_dependency_locked(&mut state, dependent_id, handle.id);
             }
             Self::invalidate_disposed_dependents_locked(&mut state, &slot.dependents);
-            if let Some(idx) = node_index(handle.id)
-                && idx < registry.len()
-            {
-                registry[idx] = None;
-            }
-            state.retire_id(handle.id);
+            registry.remove(handle.id);
             slot
         };
         // Drop outside both locks: the node owns its compute closure and
@@ -3534,24 +3475,17 @@ impl ThreadSafeContext {
         let torn_down = {
             let mut registry = self.inner.cell_fast_paths.write();
             let mut state = self.lock_state();
-            if !state.generation_matches(handle.id, handle.generation)
-                || !matches!(state.get_node(handle.id), Some(ThreadSafeNode::Source(_)))
-            {
-                return;
-            }
-            let Some(ThreadSafeNode::Source(cell)) = state.remove_node(handle.id) else {
+            let removed = state
+                .nodes
+                .remove_if(handle.id, |node| matches!(node, ThreadSafeNode::Source(_)));
+            let Some(ThreadSafeNode::Source(cell)) = removed else {
                 return;
             };
             for dependent_id in cell.dependents.iter() {
                 Self::remove_parent_dependency_locked(&mut state, dependent_id, handle.id);
             }
             Self::invalidate_disposed_dependents_locked(&mut state, &cell.dependents);
-            if let Some(idx) = node_index(handle.id)
-                && idx < registry.len()
-            {
-                registry[idx] = None;
-            }
-            state.retire_id(handle.id);
+            registry.remove(handle.id);
             cell
         };
         drop(torn_down);
@@ -3589,28 +3523,23 @@ impl ThreadSafeContext {
 
     /// Tear down whatever node `id` names, dispatching on its own kind.
     fn dispose_id(&self, id: SlotId) {
-        let (kind, generation) = {
-            let state = self.read_state();
-            let kind = match state.get_node(id) {
-                Some(ThreadSafeNode::Computed(_)) => 0u8,
-                Some(ThreadSafeNode::Source(_)) => 1,
-                Some(ThreadSafeNode::Effect(_)) => 2,
-                None => return,
-            };
-            (kind, state.generation(id))
+        let kind = match self.read_state().get_node(id) {
+            Some(ThreadSafeNode::Computed(_)) => 0u8,
+            Some(ThreadSafeNode::Source(_)) => 1,
+            Some(ThreadSafeNode::Effect(_)) => 2,
+            None => return,
         };
         match kind {
-            0 => self.dispose_slot(&Computed::<()>::from_id_generation(id, generation)),
-            1 => self.dispose_cell(&Source::<()>::from_id_generation(id, generation)),
-            _ => self.dispose_effect(&Effect::new_generation(id, generation)),
+            0 => self.dispose_slot(&Computed::<()>::from_id(id)),
+            1 => self.dispose_cell(&Source::<()>::from_id(id)),
+            _ => self.dispose_effect(&Effect::from_id(id)),
         }
     }
 
     /// Check whether an effect is still registered.
     pub fn is_effect_active(&self, handle: &Effect) -> bool {
         let state = self.read_state();
-        state.generation_matches(handle.id, handle.generation)
-            && matches!(state.get_node(handle.id), Some(ThreadSafeNode::Effect(_)))
+        matches!(state.get_node(handle.id), Some(ThreadSafeNode::Effect(_)))
     }
 
     // -- Signal API --------------------------------------------------------
@@ -3682,11 +3611,6 @@ impl ThreadSafeContext {
         let _ = self.refresh_slot(id);
     }
 
-    fn schedule_effect(&self, id: SlotId, force: bool) {
-        let mut state = self.lock_state();
-        Self::schedule_effect_locked(&mut state, id, force);
-    }
-
     fn schedule_effect_locked(state: &mut ThreadSafeState, id: SlotId, force: bool) {
         match state.get_node_mut(id) {
             Some(ThreadSafeNode::Effect(effect)) => {
@@ -3697,7 +3621,7 @@ impl ThreadSafeContext {
             _ => return,
         }
 
-        let idx = node_index(id).expect("SlotId does not fit usize");
+        let idx = id.index();
         let already_scheduled = if idx < state.scheduled_effects.len() {
             state.scheduled_effects[idx]
         } else {
@@ -3749,12 +3673,11 @@ impl ThreadSafeContext {
             let id = {
                 let mut state = self.lock_state();
                 if let Some(id) = state.pop_scheduled_effect() {
-                    if let Some(idx) = node_index(id) {
-                        if idx >= state.drain_runs.len() {
-                            state.drain_runs.resize(idx + 1, 0);
-                        }
-                        state.drain_runs[idx] = state.drain_runs[idx].saturating_add(1);
+                    let idx = id.index();
+                    if idx >= state.drain_runs.len() {
+                        state.drain_runs.resize(idx + 1, 0);
                     }
+                    state.drain_runs[idx] = state.drain_runs[idx].saturating_add(1);
                     state.run_events = EffectRunEvents::default();
                     iterations += 1;
                     if iterations >= budget {
@@ -3839,12 +3762,8 @@ impl ThreadSafeContext {
 
     /// Keep an effect subscribed whose run panicked.
     #[cold]
-    fn effect_panicked(&self, id: SlotId, generation: u64, stage: EffectStage) {
+    fn effect_panicked(&self, id: SlotId, stage: EffectStage) {
         let mut state = self.lock_state();
-        // It may be disposed, and its id may name another node by now.
-        if !state.generation_matches(id, generation) {
-            return;
-        }
         let Some(ThreadSafeNode::Effect(effect)) = state.get_node_mut(id) else {
             return;
         };
@@ -3869,7 +3788,6 @@ impl ThreadSafeContext {
         let mut guard = EffectRunGuard {
             ctx: self,
             id,
-            generation: self.generation(id),
             stage: EffectStage::Check,
         };
         self.run_effect_stages(id, &mut guard.stage);
@@ -3924,9 +3842,10 @@ impl ThreadSafeContext {
         }
         if let Some(ThreadSafeNode::Effect(effect)) = state.get_node_mut(id) {
             effect.cleanup = next_cleanup;
-        } else if let Some(cleanup) = next_cleanup {
+        } else {
+            // It was disposed while it ran.
             drop(state);
-            cleanup();
+            end_effect(run, next_cleanup);
         }
     }
 
@@ -3939,9 +3858,8 @@ impl ThreadSafeContext {
         // deschedules before calling here, so the id is provably absent
         // and the O(queue) scan can be skipped. Scanning anyway cost O(W)
         // per effect, i.e. O(W^2) per publish.
-        let scheduled = node_index(id)
-            .is_some_and(|idx| idx < state.scheduled_effects.len() && state.scheduled_effects[idx]);
-        if scheduled {
+        let scheduled = state.scheduled_effects.get(id.index());
+        if state.nodes.contains(id) && scheduled == Some(&true) {
             state.pending_effects.retain(|queued| *queued != id);
             state.deschedule_effect(id);
         }
@@ -4000,13 +3918,9 @@ impl ThreadSafeContext {
         }
     }
 
-    fn clear_slot_now_locked(&self, state: &mut ThreadSafeState, id: SlotId) {
-        self.clear_frontier_locked(state, [id]);
-    }
-
     fn clear_slot_now(&self, id: SlotId) {
-        let mut state = self.lock_state();
-        self.clear_slot_now_locked(&mut state, id);
+        let cleared = self.clear_frontier_locked(&mut self.lock_state(), [id]);
+        drop(cleared);
     }
 
     /// Clear all dependent slots without changing the cell value.
@@ -4015,20 +3929,16 @@ impl ThreadSafeContext {
             return;
         }
 
-        let should_flush = {
+        let cleared = {
             let mut state = self.lock_state();
             if state.batch_depth > 0 {
                 state.batched_cell_clears.push(handle.id);
-                false
-            } else {
-                self.clear_cell_dependents_locked(&mut state, handle.id);
-                true
+                return;
             }
+            self.clear_cell_dependents_locked(&mut state, handle.id)
         };
-
-        if should_flush {
-            self.flush_effects();
-        }
+        drop(cleared);
+        self.flush_effects();
     }
 
     /// Collect the dependents of a source or slot that changed in
@@ -4056,10 +3966,15 @@ impl ThreadSafeContext {
         Self::invalidate_frontier_locked(state, roots);
     }
 
-    fn clear_cell_dependents_locked(&self, state: &mut ThreadSafeState, id: SlotId) {
+    #[must_use]
+    fn clear_cell_dependents_locked(
+        &self,
+        state: &mut ThreadSafeState,
+        id: SlotId,
+    ) -> Vec<Arc<ThreadSafeAny>> {
         self.fill_dependents_to_tell_locked(state, id);
         let deps: EdgeVec = state.dependent_scratch.as_slice().into();
-        self.clear_frontier_locked(state, deps);
+        self.clear_frontier_locked(state, deps)
     }
 
     #[cfg(test)]
@@ -4076,16 +3991,24 @@ impl ThreadSafeContext {
         I: IntoIterator<Item = ThreadSafeInvalidationRoot>,
     {
         state.note_invalidation();
-        ThreadSafeInvalidationPlan::from_roots_locked(state, roots).apply_locked(state);
+        let plan = ThreadSafeInvalidationPlan::from_roots_locked(state, roots);
+        let cleared = plan.apply_locked(state);
+        debug_assert!(cleared.is_empty(), "marking clears no value");
     }
 
-    fn clear_frontier_locked<I>(&self, state: &mut ThreadSafeState, roots: I)
+    /// See [`ThreadSafeInvalidationPlan::apply_locked`].
+    #[must_use]
+    fn clear_frontier_locked<I>(
+        &self,
+        state: &mut ThreadSafeState,
+        roots: I,
+    ) -> Vec<Arc<ThreadSafeAny>>
     where
         I: IntoIterator<Item = SlotId>,
     {
         state.note_invalidation();
         ThreadSafeInvalidationPlan::from_clear_roots_locked(self.context_id(), state, roots)
-            .apply_locked(state);
+            .apply_locked(state)
     }
 
     /// Check whether a slot currently has a cached, fresh value.
@@ -4442,23 +4365,15 @@ mod tests {
 
     #[test]
     fn dispose_clears_the_fast_path_registry_so_a_recycled_id_inherits_nothing() {
-        // The registry is an index-keyed side table; a stale entry would alias
-        // onto whatever next claims the recycled id.
         let ctx = ThreadSafeContext::new();
         let topic = ctx.source(1i64);
         let wide = ctx.computed(move |c| c.get(&topic));
         assert_eq!(ctx.get(&wide), 1);
-        let wide_idx = node_index(wide.id).unwrap();
-        assert!(ctx.inner.slot_fast_paths.read()[wide_idx].is_some());
+        assert!(ctx.inner.slot_fast_paths.read().get(wide.id).is_some());
 
         ctx.dispose_slot(&wide);
         assert!(
-            ctx.inner
-                .slot_fast_paths
-                .read()
-                .get(wide_idx)
-                .and_then(|o| o.as_ref())
-                .is_none(),
+            ctx.inner.slot_fast_paths.read().get(wide.id).is_none(),
             "disposal must drop the fast-path registry entry"
         );
 
@@ -4493,7 +4408,11 @@ mod tests {
         ctx.dispose_effect(&stale);
 
         let source = ctx.source(1i64);
-        assert_eq!(source.id, stale.id, "the test requires recycled-id reuse");
+        assert_eq!(
+            source.id.index(),
+            stale.id.index(),
+            "the test requires recycled-id reuse"
+        );
 
         ctx.dispose_effect(&stale);
         ctx.set(&source, 2);
@@ -4508,10 +4427,11 @@ mod tests {
 
         let successor = ctx.source(2i64);
         assert_eq!(
-            successor.id, stale.id,
+            successor.id.index(),
+            stale.id.index(),
             "the test requires recycled-id reuse"
         );
-        assert_ne!(successor.generation, stale.generation);
+        assert_ne!(successor, stale);
 
         ctx.dispose_cell(&stale);
         ctx.set(&successor, 3);
@@ -5029,7 +4949,7 @@ mod tests {
 
         {
             let mut state = ctx.lock_state();
-            plan.apply_locked(&mut state);
+            drop(plan.apply_locked(&mut state));
         }
 
         assert_eq!(slot_dirty_force(&ctx, &left), (true, true));
@@ -5091,7 +5011,7 @@ mod tests {
 
         {
             let mut state = ctx.lock_state();
-            plan.apply_locked(&mut state);
+            drop(plan.apply_locked(&mut state));
         }
 
         assert!(!ctx.is_set(&doubled));

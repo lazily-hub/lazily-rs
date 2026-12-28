@@ -51,6 +51,7 @@ macro_rules! define_schema {
     };
 }
 
+mod arena;
 #[cfg(feature = "async")]
 mod async_boundary_ingress;
 #[cfg(feature = "async")]
@@ -160,6 +161,7 @@ pub mod stdlib;
 mod str0m_backend;
 #[cfg(feature = "webrtc-str0m")]
 mod str0m_net;
+mod teardown;
 mod text_crdt;
 #[cfg(feature = "thread-safe")]
 mod thread_safe;
