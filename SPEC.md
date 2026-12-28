@@ -181,7 +181,7 @@ struct EffectNode {
 - **Coalescing:** An effect scheduled through multiple dependency paths in the same invalidation pass runs once
 - **Memo guard:** Effects scheduled by dirty slot dependencies first validate those slots and skip cleanup/rerun when values are unchanged
 - **Cleanup:** Returning a cleanup closure runs it before the next rerun and on disposal
-- **Panics (`Context`):** A panic of an effect, of its cleanup, or of a computed it reads leaves the `set`, `batch` or `effect` call that ran it. When it is caught, the effects that were still waiting run with the next write, and the one that panicked stays subscribed. When a batch callback panics, its writes still count, and its panic wins over one of an effect
+- **Panics (`Context`, `ThreadSafeContext`):** A panic of an effect, of its cleanup, or of a computed it reads leaves the `set`, `batch` or `effect` call that ran it. When it is caught, the effects that were still waiting run with the next write, and the one that panicked stays subscribed. When a batch callback panics, its writes still count, and its panic wins over one of an effect. In a `ThreadSafeContext` the panic leaves the call on the thread that runs the effects, which may not be the thread that wrote
 - **Disposal:** `effect.dispose(&ctx)` unsubscribes from dependencies, removes pending scheduled work, and prevents future reruns
 
 ### Signal

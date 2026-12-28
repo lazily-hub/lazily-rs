@@ -7,11 +7,13 @@ use std::mem::MaybeUninit;
 use smallvec::SmallVec;
 #[cfg(feature = "instrumentation")]
 use std::ops::{Deref, DerefMut};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use arc_swap::ArcSwapOption;
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use std::sync::Arc;
+use std::thread::ThreadId;
 
 #[cfg(feature = "std_sync_mutex")]
 type StateRwLock<T> = std::sync::RwLock<T>;
@@ -1364,7 +1366,13 @@ impl ThreadSafeInvalidationPlan {
                     // Clearing it here bumps the revision, so the racing publish
                     // returns `Stale` and the caller re-derives. Cheap: only a
                     // slot actually mid-recompute takes this path.
-                    if slot.value.is_none() && !slot.dirty && !slot.fast_path.recompute_in_flight()
+                    //
+                    // Nor when a panic left it without a value: an effect may
+                    // wait for it to change, see `rearm_after_panic_locked`.
+                    if slot.value.is_none()
+                        && !slot.dirty
+                        && !slot.force_recompute
+                        && !slot.fast_path.recompute_in_flight()
                     {
                         continue;
                     }
@@ -1503,6 +1511,10 @@ struct ThreadSafeState {
     pending_effects: VecDeque<SlotId>,
     scheduled_effects: Vec<bool>,
     flushing_effects: bool,
+    /// The thread that drains the effects, while `flushing_effects` is set.
+    drain_thread: Option<ThreadId>,
+    /// What happened since the drain started its current effect.
+    run_events: EffectRunEvents,
     batch_depth: usize,
     batched_cells: EdgeVec,
     batched_cell_clears: EdgeVec,
@@ -1573,6 +1585,26 @@ impl ThreadSafeState {
         self.nodes.get_mut(idx).and_then(|slot| slot.take())
     }
 
+    fn end_drain(&mut self) {
+        self.flushing_effects = false;
+        self.drain_thread = None;
+    }
+
+    /// Record an invalidation for the effect that runs, if another thread runs
+    /// it. See [`EffectRunEvents`].
+    fn note_invalidation(&mut self) {
+        if self
+            .drain_thread
+            .is_some_and(|thread| thread != std::thread::current().id())
+        {
+            self.run_events.foreign_invalidation = true;
+        }
+    }
+
+    fn may_have_lost_a_write(&self) -> bool {
+        self.run_events.foreign_invalidation && self.run_events.read_panicked
+    }
+
     fn deschedule_effect(&mut self, id: SlotId) {
         let idx = node_index(id).expect("SlotId does not fit usize");
         if idx < self.scheduled_effects.len() {
@@ -1613,6 +1645,17 @@ impl ThreadSafeState {
         };
         self.dependent_scratch.extend_from_slice(&deps);
     }
+}
+
+/// Together these mean that a write may have been lost to the running effect:
+/// marking stops at a dirty slot, and the panic of that slot's recompute ended
+/// the read that would have seen the write.
+#[derive(Default)]
+struct EffectRunEvents {
+    /// Another thread invalidated something.
+    foreign_invalidation: bool,
+    /// The panic of a computed was caught by the effect, or left it.
+    read_panicked: bool,
 }
 
 struct ThreadSafeInner {
@@ -1888,15 +1931,58 @@ pub struct ThreadSafeContext {
     inner: Arc<ThreadSafeInner>,
 }
 
-struct BatchGuard {
-    ctx: ThreadSafeContext,
-    context_id: ThreadSafeContextId,
+/// Ends a batch whose body panics.
+struct BatchGuard<'a> {
+    ctx: &'a ThreadSafeContext,
 }
 
-impl Drop for BatchGuard {
+impl Drop for BatchGuard<'_> {
     fn drop(&mut self) {
-        let changes = pop_batch_frame(self.context_id);
-        self.ctx.finish_batch(changes);
+        // The body's panic is the one that leaves the batch. A second one, from
+        // an effect that runs here, would abort the process.
+        let _ = catch_unwind(AssertUnwindSafe(|| self.ctx.finish_batch()));
+    }
+}
+
+/// Dropped only when a read or refresh of `id` panics. See
+/// [`ThreadSafeContext::rearm_after_panic_locked`].
+struct RearmGuard<'a> {
+    ctx: &'a ThreadSafeContext,
+    id: SlotId,
+}
+
+impl Drop for RearmGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.ctx.lock_state();
+        if state.drain_thread == Some(std::thread::current().id()) {
+            state.run_events.read_panicked = true;
+        }
+        ThreadSafeContext::rearm_after_panic_locked(&mut state, vec![self.id]);
+    }
+}
+
+/// How far a run of an effect has come.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EffectStage {
+    /// Finding out whether a dependency changed.
+    Check,
+    /// The cleanup of the previous run.
+    Cleanup,
+    Run,
+}
+
+/// Dropped only when a run of an effect panics. Keeps the effect subscribed.
+struct EffectRunGuard<'a> {
+    ctx: &'a ThreadSafeContext,
+    id: SlotId,
+    generation: u64,
+    stage: EffectStage,
+}
+
+impl Drop for EffectRunGuard<'_> {
+    fn drop(&mut self) {
+        self.ctx
+            .effect_panicked(self.id, self.generation, self.stage);
     }
 }
 
@@ -1931,8 +2017,7 @@ struct FlushGuard {
 impl Drop for FlushGuard {
     fn drop(&mut self) {
         if self.active {
-            let mut state = self.ctx.lock_state();
-            state.flushing_effects = false;
+            self.ctx.lock_state().end_drain();
         }
     }
 }
@@ -2447,7 +2532,8 @@ impl ThreadSafeContext {
             self.register_dependency(id, parent_id);
         }
 
-        loop {
+        let rearm = RearmGuard { ctx: self, id };
+        let value = loop {
             if self.slot_recompute_in_flight(id) {
                 let _ = self.wait_for_slot_recompute(id);
                 continue;
@@ -2459,12 +2545,14 @@ impl ThreadSafeContext {
             }
 
             match self.read_slot_arc_or_dependencies::<T>(id) {
-                ThreadSafeSlotRead::Fresh(value) => return value,
+                ThreadSafeSlotRead::Fresh(value) => break value,
                 ThreadSafeSlotRead::Refresh(dependencies) => {
                     self.refresh_slot_with_dependencies(id, dependencies);
                 }
             }
-        }
+        };
+        std::mem::forget(rearm);
+        value
     }
 
     /// `read_slot_or_dependencies` for [`Self::get_arc`]: reads the authoritative
@@ -2523,7 +2611,8 @@ impl ThreadSafeContext {
             self.register_dependency(id, parent_id);
         }
 
-        loop {
+        let rearm = RearmGuard { ctx: self, id };
+        let value = loop {
             if self.slot_recompute_in_flight(id) {
                 let _ = self.wait_for_slot_recompute(id);
                 continue;
@@ -2535,12 +2624,14 @@ impl ThreadSafeContext {
             }
 
             match self.read_slot_or_dependencies(id) {
-                ThreadSafeSlotRead::Fresh(value) => return value,
+                ThreadSafeSlotRead::Fresh(value) => break value,
                 ThreadSafeSlotRead::Refresh(dependencies) => {
                     self.refresh_slot_with_dependencies(id, dependencies);
                 }
             }
-        }
+        };
+        std::mem::forget(rearm);
+        value
     }
 
     fn read_slot_or_dependencies<T>(&self, id: SlotId) -> ThreadSafeSlotRead<T>
@@ -2586,11 +2677,39 @@ impl ThreadSafeContext {
     }
 
     fn refresh_slot(&self, id: SlotId) -> bool {
-        match self.begin_refresh(id) {
+        let rearm = RearmGuard { ctx: self, id };
+        let changed = match self.begin_refresh(id) {
             ThreadSafeRefresh::Done(changed) => changed,
             ThreadSafeRefresh::Dependencies(dependencies) => {
                 self.refresh_slot_with_dependencies(id, dependencies)
             }
+        };
+        std::mem::forget(rearm);
+        changed
+    }
+
+    /// Let the next write through `ids` and the stale slots they depend on.
+    ///
+    /// Marking stops at a slot that is dirty, because its readers were told
+    /// already and have not read it since. That does not hold for a reader that
+    /// a panic stopped: it no longer waits to run. So the slots the panic left
+    /// stale become `force_recompute` without `dirty`, which still recomputes
+    /// them on a read and lets marking pass. Their fast path stays as it is: it
+    /// only answers whether they are stale.
+    #[cold]
+    fn rearm_after_panic_locked(state: &mut ThreadSafeState, mut ids: Vec<SlotId>) {
+        while let Some(id) = ids.pop() {
+            let Some(ThreadSafeNode::Computed(slot)) = state.get_node_mut(id) else {
+                continue;
+            };
+            let rearmed = !slot.dirty && slot.force_recompute;
+            let fresh = !slot.dirty && slot.value.is_some();
+            if rearmed || fresh {
+                continue;
+            }
+            slot.dirty = false;
+            slot.force_recompute = true;
+            ids.extend(slot.dependencies.iter());
         }
     }
 
@@ -3034,6 +3153,10 @@ impl ThreadSafeContext {
     }
 
     /// Run several updates as one invalidation pass.
+    ///
+    /// Effects run when the outermost batch completes, and a panic of one of
+    /// them leaves that `batch` call. When the callback itself panics, its
+    /// writes still count and its own panic is the one that leaves.
     pub fn batch<F, R>(&self, run: F) -> R
     where
         F: FnOnce(&ThreadSafeContext) -> R,
@@ -3047,14 +3170,15 @@ impl ThreadSafeContext {
                 .store(state.batch_depth, Ordering::Release);
         }
         push_batch_frame(context_id);
-        let _guard = BatchGuard {
-            ctx: self.clone(),
-            context_id,
-        };
-        run(self)
+        let guard = BatchGuard { ctx: self };
+        let result = run(self);
+        std::mem::forget(guard);
+        self.finish_batch();
+        result
     }
 
-    fn finish_batch(&self, changes: ThreadSafeBatchChanges) {
+    fn finish_batch(&self) {
+        let changes = pop_batch_frame(self.context_id());
         let should_flush = {
             let mut state = self.lock_state();
             assert!(state.batch_depth > 0, "finish_batch called without batch");
@@ -3138,6 +3262,11 @@ impl ThreadSafeContext {
 
     /// Create an effect, run it immediately, and rerun it after tracked
     /// dependencies invalidate.
+    ///
+    /// A panic of an effect leaves the call that ran it: `set`, `batch` or
+    /// `effect`, on the thread that made that call. When it is caught, the
+    /// effects that were still waiting run with the next write, and the one that
+    /// panicked runs again when something it read changes.
     pub fn effect<F, R>(&self, run: F) -> Effect
     where
         F: Fn(&ThreadSafeContext) -> R + Send + Sync + 'static,
@@ -3506,6 +3635,7 @@ impl ThreadSafeContext {
                 return;
             }
             state.flushing_effects = true;
+            state.drain_thread = Some(std::thread::current().id());
             // Only the outer drain owns the attribution buffer; clearing here
             // (not per iteration) keeps a terminating flush free of scans.
             state.drain_runs.clear();
@@ -3536,18 +3666,19 @@ impl ThreadSafeContext {
                         }
                         state.drain_runs[idx] = state.drain_runs[idx].saturating_add(1);
                     }
+                    state.run_events = EffectRunEvents::default();
                     iterations += 1;
                     if iterations >= budget {
                         let report = Self::drain_exhaustion_report(&state, iterations, budget);
                         state.last_drain_exhaustion = Some(report);
-                        state.flushing_effects = false;
+                        state.end_drain();
                         guard.active = false;
                         None
                     } else {
                         Some(id)
                     }
                 } else {
-                    state.flushing_effects = false;
+                    state.end_drain();
                     guard.active = false;
                     None
                 }
@@ -3617,7 +3748,46 @@ impl ThreadSafeContext {
         self.lock_state().drain_budget = budget;
     }
 
+    /// Keep an effect subscribed whose run panicked.
+    #[cold]
+    fn effect_panicked(&self, id: SlotId, generation: u64, stage: EffectStage) {
+        let mut state = self.lock_state();
+        // It may be disposed, and its id may name another node by now.
+        if !state.generation_matches(id, generation) {
+            return;
+        }
+        let Some(ThreadSafeNode::Effect(effect)) = state.get_node_mut(id) else {
+            return;
+        };
+        // The next write that reaches it runs it, even when that write changes
+        // no value.
+        effect.force_run = true;
+        let dependencies = effect.dependencies.to_vec();
+        match stage {
+            // The check itself may have scheduled it again.
+            EffectStage::Check => state.deschedule_effect(id),
+            // It did not run for this write, so it keeps its place in the queue.
+            EffectStage::Cleanup => Self::schedule_effect_locked(&mut state, id, true),
+            EffectStage::Run => {}
+        }
+        Self::rearm_after_panic_locked(&mut state, dependencies);
+        if state.may_have_lost_a_write() {
+            Self::schedule_effect_locked(&mut state, id, true);
+        }
+    }
+
     fn run_effect(&self, id: SlotId) {
+        let mut guard = EffectRunGuard {
+            ctx: self,
+            id,
+            generation: self.generation(id),
+            stage: EffectStage::Check,
+        };
+        self.run_effect_stages(id, &mut guard.stage);
+        std::mem::forget(guard);
+    }
+
+    fn run_effect_stages(&self, id: SlotId, stage: &mut EffectStage) {
         if !self.effect_should_run(id) {
             return;
         }
@@ -3648,8 +3818,10 @@ impl ThreadSafeContext {
         };
 
         if let Some(cleanup) = cleanup {
+            *stage = EffectStage::Cleanup;
             cleanup();
         }
+        *stage = EffectStage::Run;
 
         let _tracking = push_tracking_frame_with_known_dependencies(
             self.context_id(),
@@ -3668,6 +3840,9 @@ impl ThreadSafeContext {
                 &old_dependencies,
                 &new_dependencies,
             );
+            if state.may_have_lost_a_write() {
+                Self::schedule_effect_locked(&mut state, id, true);
+            }
         }
         if let Some(ThreadSafeNode::Effect(effect)) = state.get_node_mut(id) {
             effect.cleanup = next_cleanup;
@@ -3803,6 +3978,7 @@ impl ThreadSafeContext {
     where
         I: IntoIterator<Item = ThreadSafeInvalidationRoot>,
     {
+        state.note_invalidation();
         ThreadSafeInvalidationPlan::from_roots_locked(state, roots).apply_locked(state);
     }
 
@@ -3810,6 +3986,7 @@ impl ThreadSafeContext {
     where
         I: IntoIterator<Item = SlotId>,
     {
+        state.note_invalidation();
         ThreadSafeInvalidationPlan::from_clear_roots_locked(state, roots).apply_locked(state);
     }
 
