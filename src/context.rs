@@ -37,6 +37,19 @@ type EdgeVec = SmallVec<[SlotId; 2]>;
 #[cfg(feature = "vec_edges")]
 type EdgeVec = Vec<SlotId>;
 
+/// `edges.clone()`, which copies one by one in a `SmallVec`.
+#[inline]
+fn copy_edges(edges: &EdgeVec) -> EdgeVec {
+    #[cfg(not(feature = "vec_edges"))]
+    {
+        EdgeVec::from_slice(edges)
+    }
+    #[cfg(feature = "vec_edges")]
+    {
+        edges.clone()
+    }
+}
+
 // The per-node `TypeId` exists only to power belt-and-suspenders type-mismatch
 // asserts. In release builds it is a zero-sized `()` so it costs nothing to
 // store (16 B/node saved at 10M-node scale); in debug builds it is a real
@@ -360,6 +373,13 @@ impl AnyValue {
         }
     }
 
+    /// Drop the value where it is. `drop` moves it first, and that copy waits for
+    /// the store of the tag: nearly half the time of a write without readers.
+    #[inline]
+    fn clear(&mut self) {
+        *self = AnyValue::None;
+    }
+
     #[inline]
     pub(crate) fn is_none(&self) -> bool {
         matches!(self, AnyValue::None)
@@ -660,6 +680,16 @@ impl TrackGuard<'_> {
     }
 }
 
+/// What a write still owes to the readers of the source.
+enum AfterWrite {
+    /// Nothing until the batch ends.
+    Batched,
+    /// #lzspecrevisionengine: the write started a new revision.
+    Revision,
+    /// To mark its dependents, if it has any.
+    Push { dependents: bool },
+}
+
 /// How far a run of an effect has come.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EffectStage {
@@ -822,8 +852,7 @@ impl Context {
         dependency_id: SlotId,
         dependent_id: SlotId,
     ) {
-        // A reader may be disposed while it runs. An edge to it would stay.
-        if dependency_id == dependent_id || !inner.nodes.contains(dependent_id) {
+        if dependency_id == dependent_id {
             return;
         }
 
@@ -832,6 +861,37 @@ impl Context {
         // Disjoint field borrows: the node comes from `nodes`, the index from
         // its own field, so both can be held at once.
         let inner_mut = &mut *inner;
+        // A reader may be disposed while it runs. An edge to it would stay.
+        let Some(node) = Self::get_node_mut(&mut inner_mut.nodes, dependent_id) else {
+            return;
+        };
+        let index = &mut inner_mut.dependencies_index;
+        match node {
+            Node::Computed(parent) => {
+                #[cfg(feature = "instrumentation")]
+                {
+                    edge_added =
+                        edge_insert(&mut parent.dependencies, dependency_id, dependent_id, index);
+                }
+                #[cfg(not(feature = "instrumentation"))]
+                {
+                    edge_insert(&mut parent.dependencies, dependency_id, dependent_id, index);
+                }
+            }
+            Node::Effect(parent) => {
+                let added =
+                    edge_insert(&mut parent.dependencies, dependency_id, dependent_id, index);
+                if added && inner_mut.revision > parent.ran_at {
+                    parent.late_reads.insert(dependency_id, inner_mut.revision);
+                }
+                #[cfg(feature = "instrumentation")]
+                {
+                    edge_added = added;
+                }
+            }
+            Node::Source(_) => {}
+        }
+
         if let Some(node) = Self::get_node_mut(&mut inner_mut.nodes, dependency_id) {
             let index = &mut inner_mut.dependents_index;
             match node {
@@ -842,39 +902,6 @@ impl Context {
                     edge_insert(&mut c.dependents, dependent_id, dependency_id, index);
                 }
                 Node::Effect(_) => {}
-            }
-        }
-
-        if let Some(node) = Self::get_node_mut(&mut inner_mut.nodes, dependent_id) {
-            let index = &mut inner_mut.dependencies_index;
-            match node {
-                Node::Computed(parent) => {
-                    #[cfg(feature = "instrumentation")]
-                    {
-                        edge_added = edge_insert(
-                            &mut parent.dependencies,
-                            dependency_id,
-                            dependent_id,
-                            index,
-                        );
-                    }
-                    #[cfg(not(feature = "instrumentation"))]
-                    {
-                        edge_insert(&mut parent.dependencies, dependency_id, dependent_id, index);
-                    }
-                }
-                Node::Effect(parent) => {
-                    let added =
-                        edge_insert(&mut parent.dependencies, dependency_id, dependent_id, index);
-                    if added && inner_mut.revision > parent.ran_at {
-                        parent.late_reads.insert(dependency_id, inner_mut.revision);
-                    }
-                    #[cfg(feature = "instrumentation")]
-                    {
-                        edge_added = added;
-                    }
-                }
-                Node::Source(_) => {}
             }
         }
 
@@ -1181,8 +1208,26 @@ impl Context {
 
     /// Read a computed slot's value **without** registering a dependency edge.
     fn get_slot_untracked<T: Clone + 'static>(&self, id: SlotId) -> T {
-        self.refresh_slot(id);
+        {
+            let inner = self.inner.borrow();
+            if let Some(Node::Computed(slot)) = Self::get_node(&inner.nodes, id)
+                && slot.is_fresh(inner.revision_mode, inner.revision)
+            {
+                return Self::clone_slot_value(slot);
+            }
+        }
+        self.refresh_stale_slot(id);
         self.read_refreshed_slot(id)
+    }
+
+    /// Clone the value of a slot that has one.
+    #[inline]
+    fn clone_slot_value<T: Clone + 'static>(slot: &ComputedNode) -> T {
+        assert!(
+            slot.type_id == node_type_tag::<T>(),
+            "type mismatch in slot"
+        );
+        unsafe { slot.value.as_t_ref_unchecked::<T>() }.clone()
     }
 
     /// The value of a slot that was refreshed just now.
@@ -1191,29 +1236,20 @@ impl Context {
         if let Some(Node::Computed(slot)) = Self::get_node(&inner.nodes, id)
             && !slot.value.is_none()
         {
-            assert!(
-                slot.type_id == node_type_tag::<T>(),
-                "type mismatch in slot"
-            );
-            return unsafe { slot.value.as_t_ref_unchecked::<T>() }.clone();
+            return Self::clone_slot_value(slot);
         }
         panic!("get_slot called on unset or non-slot id");
     }
 
-    /// Refresh a slot if its cached value may be stale.
-    ///
-    /// Returns true only when the slot's computed value changed. Downstream
-    /// dependents use this as the memoization guard: a dirty dependency whose
-    /// value recomputes equal does not force them to recompute.
-    /// Mark a slot as actively refreshing, returning a RAII guard that clears
-    /// the flag on drop. Returns `None` for non-slot ids (nothing to refresh).
+    /// Mark a stale slot as actively refreshing until the guard in the frame is
+    /// dropped. Returns `None` for non-slot ids (nothing to refresh).
     ///
     /// Panics if the slot is already in-progress: that means the recompute walk
     /// has re-entered a slot still on the call stack, i.e. a dependency cycle.
     /// Surfacing it as a deterministic panic turns an otherwise-divergent
     /// infinite recompute / stack overflow into a recoverable error a caller
     /// can `catch_unwind` and render as a `#CIRCULAR!`-style value.
-    fn enter_refresh(&self, id: SlotId) -> Option<RefreshGuard<'_>> {
+    fn enter_refresh(&self, id: SlotId) -> Option<RefreshFrame<'_>> {
         let mut inner = self.inner.borrow_mut();
         match Self::get_node_mut(&mut inner.nodes, id) {
             Some(Node::Computed(slot)) => {
@@ -1227,14 +1263,30 @@ impl Context {
                     );
                 }
                 slot.in_progress = true;
-                Some(RefreshGuard { ctx: self, id })
+                Some(RefreshFrame {
+                    id,
+                    dependencies: copy_edges(&slot.dependencies),
+                    next: 0,
+                    dependency_changed: false,
+                    _guard: RefreshGuard { ctx: self, id },
+                })
             }
             _ => None,
         }
     }
 
+    /// Refresh a slot if its cached value may be stale.
+    ///
+    /// Returns true only when the slot's computed value changed. Downstream
+    /// dependents use this as the memoization guard: a dirty dependency whose
+    /// value recomputes equal does not force them to recompute.
     fn refresh_slot(&self, id: SlotId) -> bool {
-        let Some(mut frame) = self.begin_refresh(id) else {
+        self.slot_is_stale(id) && self.refresh_stale_slot(id)
+    }
+
+    /// [`refresh_slot`](Self::refresh_slot) for an `id` that is not a fresh slot.
+    fn refresh_stale_slot(&self, id: SlotId) -> bool {
+        let Some(mut frame) = self.enter_refresh(id) else {
             return false;
         };
         let rearm = RearmGuard { ctx: self, id };
@@ -1307,50 +1359,27 @@ impl Context {
     /// fresh, or `id` is not a slot.
     #[inline]
     fn begin_refresh(&self, id: SlotId) -> Option<RefreshFrame<'_>> {
-        // Fast path: clean cache hit. When the slot holds a value and is
-        // neither dirty nor force-recompute, no upstream value can have
-        // changed since the last compute — invalidation always sets
-        // `dirty=true` on dependents via `mark_slot_dirty` (called from
-        // `invalidate_dependent_from_changed_value` with `force_recompute=true`
-        // for both cell- and slot-driven changes). The dependency-refresh walk,
-        // the cycle guard, and the dirty-flag clear are therefore all
-        // unnecessary on this path. This is the hot path for cached slot
-        // reads: it collapses the borrowMut (enter_refresh) + guard-drop
-        // borrowMut + dependencies Vec clone + per-dep `is_slot_node` borrows
-        // + needs_recompute borrow + clear_slot_dirty_flags borrowMut down to a
-        // single shared borrow.
-        {
-            let inner = self.inner.borrow();
-            match Self::get_node(&inner.nodes, id) {
-                Some(Node::Computed(slot)) => {
-                    if slot.is_fresh(inner.revision_mode, inner.revision) {
-                        return None;
-                    }
-                }
-                _ => return None,
-            }
+        // A slot that holds a value and is neither dirty nor force-recompute has
+        // nothing to do: no upstream value can have changed since the last
+        // compute, because invalidation always marks its dependents. So this
+        // path needs no dependency walk and no cycle guard.
+        if !self.slot_is_stale(id) {
+            return None;
         }
+        // Cycle guard: if the pull-based walk re-enters the same slot (a slot
+        // that depends on itself directly or transitively), this panics with a
+        // diagnostic instead of walking forever.
+        self.enter_refresh(id)
+    }
 
-        // Cycle guard: mark this slot in-progress for the duration of the
-        // refresh. If the pull-based walk re-enters the same slot (a slot that
-        // depends on itself directly or transitively), `enter_refresh` panics
-        // with a diagnostic instead of walking forever.
-        let guard = self.enter_refresh(id)?;
-
-        let dependencies = {
-            let inner = self.inner.borrow();
-            match Self::get_node(&inner.nodes, id) {
-                Some(Node::Computed(slot)) => slot.dependencies.clone(),
-                _ => return None,
-            }
-        };
-        Some(RefreshFrame {
-            id,
-            dependencies,
-            next: 0,
-            dependency_changed: false,
-            _guard: guard,
-        })
+    /// Whether `id` is a slot whose cached value may be out of date.
+    #[inline]
+    fn slot_is_stale(&self, id: SlotId) -> bool {
+        let inner = self.inner.borrow();
+        match Self::get_node(&inner.nodes, id) {
+            Some(Node::Computed(slot)) => !slot.is_fresh(inner.revision_mode, inner.revision),
+            _ => false,
+        }
     }
 
     /// Recompute `id` if it still has to be, its dependencies being up to date.
@@ -1443,7 +1472,7 @@ impl Context {
         // context is not borrowed.
         let unchanged = self.equals_cached(id, &result);
         let mut replaced = AnyValue::None;
-        let changed = {
+        let (changed, tell_dependents) = {
             let mut inner = self.inner.borrow_mut();
             let (rev_mode, rev) = (inner.revision_mode, inner.revision);
             let slot = match Self::get_node_mut(&mut inner.nodes, id) {
@@ -1456,19 +1485,22 @@ impl Context {
             if rev_mode {
                 slot.verified_at = rev;
             }
-            if unchanged {
-                false
-            } else {
+            let changed = !unchanged && had_value;
+            if !unchanged {
                 replaced = std::mem::replace(&mut slot.value, result);
                 slot.changed_at = rev;
-                had_value
             }
+            // #lzspecrevisionengine: in revision mode, downstream slots detect
+            // staleness via `verified_at < revision` (the global revision was
+            // bumped on the write). No dirty walk needed — the cone walk is the
+            // push cost revision mode eliminates.
+            (changed, changed && !rev_mode && !slot.dependents.is_empty())
         };
 
-        if changed {
-            self.notify_slot_value_changed(id);
+        if tell_dependents {
+            self.invalidate_dependents_now(id);
         }
-        drop(replaced);
+        replaced.clear();
 
         changed
     }
@@ -1778,30 +1810,42 @@ impl Context {
 
         if changed {
             let mut replaced = AnyValue::None;
-            {
+            let after = {
                 let mut inner = self.inner.borrow_mut();
-                match Self::get_node_mut(&mut inner.nodes, handle_id) {
+                let inner = &mut *inner;
+                // Comparing the values may have disposed it.
+                let Some(Node::Source(c)) = Self::get_node_mut(&mut inner.nodes, handle_id) else {
+                    return;
+                };
+                if std::mem::needs_drop::<T>() {
                     // The drop of the old value may use the context.
-                    Some(Node::Source(c)) if std::mem::needs_drop::<T>() => {
-                        replaced = std::mem::replace(&mut c.value, AnyValue::from_value(new_value));
-                    }
-                    Some(Node::Source(c)) => c.value = AnyValue::from_value(new_value),
-                    // Comparing the values has disposed it.
-                    _ => return,
+                    replaced = std::mem::replace(&mut c.value, AnyValue::from_value(new_value));
+                } else {
+                    c.value = AnyValue::from_value(new_value);
                 }
-            }
-            if self.is_batching() {
-                self.inner.borrow_mut().batched_cells.push(handle_id);
-                drop(replaced);
-            } else if self.inner.borrow().revision_mode {
-                // #lzspecrevisionengine: O(1) write — bump the global revision
-                // counter; no dependent cone walk. Slot staleness is detected
-                // lazily on read via `verified_at < revision`. Effects are
-                // notified via the revision-mode flush scan.
-                Self::advance_revision_locked(&mut self.inner.borrow_mut(), &[handle_id]);
-                drop(replaced);
-                self.flush_effects_revision();
-            } else {
+                if inner.batch_depth > 0 {
+                    inner.batched_cells.push(handle_id);
+                    AfterWrite::Batched
+                } else if inner.revision_mode {
+                    // #lzspecrevisionengine: O(1) write — bump the global revision
+                    // counter; no dependent cone walk. Slot staleness is detected
+                    // lazily on read via `verified_at < revision`. Effects are
+                    // notified via the revision-mode flush scan.
+                    inner.revision += 1;
+                    c.changed_at = inner.revision;
+                    AfterWrite::Revision
+                } else {
+                    AfterWrite::Push {
+                        dependents: !c.dependents.is_empty(),
+                    }
+                }
+            };
+            match after {
+                AfterWrite::Batched => replaced.clear(),
+                AfterWrite::Revision => {
+                    replaced.clear();
+                    self.flush_effects_revision();
+                }
                 // Store-without-cascade: dirty-mark the dependent cone, then flush
                 // effects ONLY when the cone actually contains an Effect. A cell
                 // with no active (Effect-bearing) dependent stores its latest
@@ -1813,10 +1857,12 @@ impl Context {
                 // Effects also wait here after another one panicked. The slot
                 // they read may be dirty already, and then the walk does not
                 // reach them.
-                let scheduled = self.invalidate_cell_dependents_now(handle_id);
-                drop(replaced);
-                if scheduled || self.has_pending_effects() {
-                    self.flush_effects();
+                AfterWrite::Push { dependents } => {
+                    let scheduled = dependents && self.invalidate_cell_dependents_now(handle_id);
+                    replaced.clear();
+                    if scheduled || self.has_pending_effects() {
+                        self.flush_effects();
+                    }
                 }
             }
         }
@@ -2188,7 +2234,10 @@ impl Context {
     }
 
     fn schedule_effect(&self, id: SlotId, force: bool) {
-        let mut inner = self.inner.borrow_mut();
+        Self::schedule_effect_locked(&mut self.inner.borrow_mut(), id, force);
+    }
+
+    fn schedule_effect_locked(inner: &mut ContextInner, id: SlotId, force: bool) {
         let exists = match Self::get_node_mut(&mut inner.nodes, id) {
             Some(Node::Effect(effect)) => {
                 if force {
@@ -2244,8 +2293,11 @@ impl Context {
     /// provably not in the queue. Scanning for it anyway cost O(W) per effect,
     /// i.e. O(W^2) per publish — measured at 11276 ns/effect at width 65536
     /// against 27.8 at width 16, on identical total work.
-    fn remove_pending_effect(&self, id: SlotId) {
-        let mut inner = self.inner.borrow_mut();
+    ///
+    /// The flag belongs to the place of the node, so `id` must name a live effect:
+    /// otherwise the flag is that of the next one there, which waits to run.
+    fn remove_pending_effect_locked(inner: &mut ContextInner, id: SlotId) {
+        debug_assert!(inner.nodes.contains(id));
         let idx = id.index();
         if idx < inner.scheduled_effects.len() && inner.scheduled_effects[idx] {
             inner.pending_effects.retain(|queued| *queued != id);
@@ -2298,7 +2350,7 @@ impl Context {
     pub(crate) fn flush_effects(&self) {
         {
             let mut inner = self.inner.borrow_mut();
-            if inner.flushing_effects {
+            if inner.flushing_effects || inner.pending_effects.is_empty() {
                 return;
             }
             inner.flushing_effects = true;
@@ -2312,14 +2364,9 @@ impl Context {
         loop {
             let id = {
                 let mut inner = self.inner.borrow_mut();
-                match Self::pop_scheduled_effect(&mut inner) {
-                    Some(id) => id,
-                    None => return,
-                }
-            };
-
-            {
-                let mut inner = self.inner.borrow_mut();
+                let Some(id) = Self::pop_scheduled_effect(&mut inner) else {
+                    return;
+                };
                 let idx = id.index();
                 if idx >= inner.drain_runs.len() {
                     inner.drain_runs.resize(idx + 1, 0);
@@ -2332,7 +2379,8 @@ impl Context {
                     inner.last_drain_exhaustion = Some(report);
                     return;
                 }
-            }
+                id
+            };
 
             self.run_effect(id);
         }
@@ -2415,8 +2463,10 @@ impl Context {
     /// write — the effect-side cost is decoupled from the write-path cone walk
     /// that revision mode eliminates.
     fn flush_effects_revision(&self) {
-        let candidates: Vec<(SlotId, bool)> = {
-            let inner = self.inner.borrow();
+        {
+            let mut inner = self.inner.borrow_mut();
+            let mut candidates = std::mem::take(&mut inner.effects_scratch);
+            candidates.clear();
             let may_have_changed = |effect: &EffectNode| {
                 effect.dependencies.iter().any(|&dependency| {
                     match Self::get_node(&inner.nodes, dependency) {
@@ -2438,10 +2488,11 @@ impl Context {
                 };
                 runs.then_some((id, effect.failed_at.is_some()))
             };
-            inner.all_effect_ids.iter().filter_map(candidate).collect()
-        };
-        for (id, force) in candidates {
-            self.schedule_effect(id, force);
+            candidates.extend(inner.all_effect_ids.iter().filter_map(candidate));
+            for &(id, force) in &candidates {
+                Self::schedule_effect_locked(&mut inner, id, force);
+            }
+            inner.effects_scratch = candidates;
         }
         self.flush_effects();
     }
@@ -2484,14 +2535,15 @@ impl Context {
             } else {
                 effect.force_run = true;
             }
-            effect.dependencies.clone()
+            let dependencies = effect.dependencies.clone();
+            if stage == EffectStage::Check {
+                // The check itself may have scheduled it again.
+                Self::remove_pending_effect_locked(&mut inner, id);
+            }
+            dependencies
         };
         match stage {
-            EffectStage::Check => {
-                // The check itself may have scheduled it again.
-                self.remove_pending_effect(id);
-                self.rearm_after_panic(&dependencies);
-            }
+            EffectStage::Check => self.rearm_after_panic(&dependencies),
             // No write reaches it now, so it keeps its place in the queue.
             EffectStage::Cleanup => self.schedule_effect(id, true),
             EffectStage::Run => {}
@@ -2512,7 +2564,6 @@ impl Context {
         if !self.effect_should_run(id) {
             return;
         }
-        self.remove_pending_effect(id);
 
         let run: Rc<EffectFn>;
         let old_deps;
@@ -2531,6 +2582,7 @@ impl Context {
             effect.late_reads.clear();
             effect.failed_at = None;
             run = Rc::clone(&effect.run);
+            Self::remove_pending_effect_locked(&mut inner, id);
             if !inner.dependencies_index.is_empty() {
                 inner.dependencies_index.remove(&id);
             }
@@ -2559,18 +2611,16 @@ impl Context {
     }
 
     fn effect_should_run(&self, id: SlotId) -> bool {
-        let (force_run, dependencies, revision_mode) = {
+        let (dependencies, revision_mode) = {
             let inner = self.inner.borrow();
             let Some(Node::Effect(effect)) = Self::get_node(&inner.nodes, id) else {
                 return false;
             };
-            let dependencies = effect.dependencies.clone();
-            (effect.force_run, dependencies, inner.revision_mode)
+            if effect.force_run {
+                return true;
+            }
+            (copy_edges(&effect.dependencies), inner.revision_mode)
         };
-
-        if force_run {
-            return true;
-        }
 
         if revision_mode {
             // #lzspecrevisionengine: another reader may have brought a computed
@@ -2764,49 +2814,47 @@ impl Context {
     /// which re-borrowed per node — for fan-out 256 this cuts ~768 RefCell operations
     /// to 1 (#lzbatchborrow).
     fn invalidate_dependents_now(&self, id: SlotId) -> bool {
-        let effects_to_schedule = {
-            let mut inner = self.inner.borrow_mut();
-            let inner_mut = &mut *inner;
-            // Swap the dependent list into a reused buffer instead of cloning
-            // it. Cloning cost 8 bytes per dependent plus an allocation on
-            // every set_cell — 10.7ms per publish at width 1M — even when
-            // nothing downstream was read. The graph is acyclic, so marking
-            // cannot reach `id` again and observe the borrowed-out list.
-            let written = match Self::get_node_mut(&mut inner_mut.nodes, id) {
-                Some(Node::Source(c)) if c.dependents.is_empty() => return false,
-                Some(Node::Computed(s)) if s.dependents.is_empty() => return false,
-                Some(Node::Source(c)) => {
-                    std::mem::swap(&mut c.dependents, &mut inner_mut.roots_scratch);
-                    true
-                }
-                Some(Node::Computed(s)) => {
-                    std::mem::swap(&mut s.dependents, &mut inner_mut.roots_scratch);
-                    false
-                }
-                _ => return false,
-            };
-            let roots = std::mem::take(&mut inner.roots_scratch);
-            inner.effects_scratch.clear();
-            Self::mark_frontier_locked(&mut inner, &roots, written);
-            inner.roots_scratch = roots;
-            // put the list back on its node
-            let inner_mut = &mut *inner;
-            match Self::get_node_mut(&mut inner_mut.nodes, id) {
-                Some(Node::Source(c)) => {
-                    std::mem::swap(&mut c.dependents, &mut inner_mut.roots_scratch)
-                }
-                Some(Node::Computed(s)) => {
-                    std::mem::swap(&mut s.dependents, &mut inner_mut.roots_scratch)
-                }
-                _ => {}
+        let mut inner = self.inner.borrow_mut();
+        let inner_mut = &mut *inner;
+        // Swap the dependent list into a reused buffer instead of cloning
+        // it. Cloning cost 8 bytes per dependent plus an allocation on
+        // every set_cell — 10.7ms per publish at width 1M — even when
+        // nothing downstream was read. The graph is acyclic, so marking
+        // cannot reach `id` again and observe the borrowed-out list.
+        let written = match Self::get_node_mut(&mut inner_mut.nodes, id) {
+            Some(Node::Source(c)) if c.dependents.is_empty() => return false,
+            Some(Node::Computed(s)) if s.dependents.is_empty() => return false,
+            Some(Node::Source(c)) => {
+                std::mem::swap(&mut c.dependents, &mut inner_mut.roots_scratch);
+                true
             }
-            std::mem::take(&mut inner.effects_scratch)
+            Some(Node::Computed(s)) => {
+                std::mem::swap(&mut s.dependents, &mut inner_mut.roots_scratch);
+                false
+            }
+            _ => return false,
         };
-        let scheduled = !effects_to_schedule.is_empty();
-        for (effect_id, force) in effects_to_schedule.iter().copied() {
-            self.schedule_effect(effect_id, force);
+        let roots = std::mem::take(&mut inner.roots_scratch);
+        inner.effects_scratch.clear();
+        Self::mark_frontier_locked(&mut inner, &roots, written);
+        inner.roots_scratch = roots;
+        // put the list back on its node
+        let inner_mut = &mut *inner;
+        match Self::get_node_mut(&mut inner_mut.nodes, id) {
+            Some(Node::Source(c)) => {
+                std::mem::swap(&mut c.dependents, &mut inner_mut.roots_scratch)
+            }
+            Some(Node::Computed(s)) => {
+                std::mem::swap(&mut s.dependents, &mut inner_mut.roots_scratch)
+            }
+            _ => {}
         }
-        self.inner.borrow_mut().effects_scratch = effects_to_schedule;
+        let effects_to_schedule = std::mem::take(&mut inner.effects_scratch);
+        for &(effect_id, force) in &effects_to_schedule {
+            Self::schedule_effect_locked(&mut inner, effect_id, force);
+        }
+        let scheduled = !effects_to_schedule.is_empty();
+        inner.effects_scratch = effects_to_schedule;
         scheduled
     }
 
@@ -2849,10 +2897,12 @@ impl Context {
         let stack = &mut inner.mark_scratch;
         let effects = &mut inner.effects_scratch;
         stack.clear();
-        for &root in roots {
-            stack.push((root, true));
-        }
-        while let Some((id, force)) = stack.pop() {
+        // The last root first, as if all of them were on the stack.
+        let mut roots = roots.iter().rev();
+        while let Some((id, force)) = stack
+            .pop()
+            .or_else(|| roots.next().map(|&root| (root, true)))
+        {
             match Self::get_node_mut(nodes, id) {
                 Some(Node::Computed(slot)) => {
                     if !written && slot.force_recompute {
@@ -2917,17 +2967,6 @@ impl Context {
             }
         }
         cleared
-    }
-
-    fn notify_slot_value_changed(&self, id: SlotId) {
-        // #lzspecrevisionengine: in revision mode, downstream slots detect
-        // staleness via `verified_at < revision` (the global revision was bumped
-        // on the write). No dirty walk needed — the cone walk is the push cost
-        // revision mode eliminates.
-        if self.inner.borrow().revision_mode {
-            return;
-        }
-        self.invalidate_dependents_now(id);
     }
 
     /// Check whether a slot currently has a cached, fresh value (for testing).
@@ -4320,6 +4359,41 @@ mod tests {
     /// LIFO, so the very next node allocated reuses it and now aliases that
     /// tombstone. The recycled node must still run exactly once — never twice
     /// (tombstone plus its own entry) and never zero times.
+    #[test]
+    fn an_effect_that_ends_in_its_own_check_leaves_the_next_one_queued() {
+        use std::cell::Cell;
+        for ctx in [Context::new(), Context::with_revision_engine()] {
+            let first: Rc<Cell<Option<Effect>>> = Rc::default();
+            let second: Rc<Cell<Option<Effect>>> = Rc::default();
+            let runs = Rc::new(Cell::new(0));
+
+            let source = ctx.source(0);
+            // Whether the first effect has to run is found out by computing this,
+            // which replaces it by the second one at the same place.
+            let swaps = {
+                let (first, second, runs) = (first.clone(), second.clone(), runs.clone());
+                ctx.computed(move |c| {
+                    let value = c.get(&source);
+                    if let (1, Some(effect)) = (value, first.take()) {
+                        c.untracked().dispose_effect(&effect);
+                        let runs = runs.clone();
+                        let next = c.untracked().effect(move |_| runs.set(runs.get() + 1));
+                        assert_eq!(next.id.index(), effect.id.index());
+                        second.set(Some(next));
+                    }
+                    value
+                })
+            };
+            first.set(Some(ctx.effect(move |c| {
+                c.get(&swaps);
+            })));
+
+            ctx.set(&source, 1);
+            assert!(second.get().is_some_and(|next| ctx.is_effect_active(&next)));
+            assert_eq!(runs.get(), 1, "the second effect runs");
+        }
+    }
+
     #[test]
     fn a_tombstone_does_not_disturb_a_recycled_id() {
         use std::cell::RefCell;

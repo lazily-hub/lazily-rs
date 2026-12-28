@@ -1290,6 +1290,16 @@ struct ThreadSafeSlotRecomputeState {
     waiters: usize,
 }
 
+/// See [`ThreadSafeContext::slot_readiness`].
+enum SlotReadiness {
+    /// Another thread computes it.
+    InFlight,
+    /// It is stale, and no slot below it can turn out to be unchanged.
+    StaleWithoutSlotDependencies,
+    /// It is fresh, or that depends on the slots it read, or it is gone.
+    Other,
+}
+
 struct ThreadSafeRecomputeStart {
     revision: u64,
     was_unset: bool,
@@ -1734,14 +1744,12 @@ impl ThreadSafeState {
 
     fn fill_dependent_scratch(&mut self, id: SlotId) {
         self.dependent_scratch.clear();
-        // A promoted edge list is not contiguous, so materialise rather than
-        // borrow a slice.
-        let deps: Vec<SlotId> = match self.get_node(id) {
-            Some(ThreadSafeNode::Computed(slot)) => slot.dependents.to_vec(),
-            Some(ThreadSafeNode::Source(cell)) => cell.dependents.to_vec(),
+        let dependents = match self.nodes.get(id) {
+            Some(ThreadSafeNode::Computed(slot)) => &slot.dependents,
+            Some(ThreadSafeNode::Source(cell)) => &cell.dependents,
             _ => return,
         };
-        self.dependent_scratch.extend_from_slice(&deps);
+        self.dependent_scratch.extend(dependents.iter());
     }
 }
 
@@ -2262,10 +2270,18 @@ impl ThreadSafeContext {
             .unwrap_or(false)
     }
 
-    fn slot_needs_refresh_without_slot_dependencies(&self, id: SlotId) -> bool {
-        self.slot_fast_path(id)
-            .map(|fast_path| fast_path.needs_refresh_without_slot_dependencies())
-            .unwrap_or(false)
+    /// What to do about `id` before its value is read. This runs before every
+    /// read, so it borrows the fast path and does not take a share of it. It only
+    /// looks at flags, so no user code runs while the registry is locked.
+    fn slot_readiness(&self, id: SlotId) -> SlotReadiness {
+        let registry = self.inner.slot_fast_paths.read();
+        match registry.get(id) {
+            Some(fast_path) if fast_path.recompute_in_flight() => SlotReadiness::InFlight,
+            Some(fast_path) if fast_path.needs_refresh_without_slot_dependencies() => {
+                SlotReadiness::StaleWithoutSlotDependencies
+            }
+            _ => SlotReadiness::Other,
+        }
     }
 
     fn callback_activity(&self) -> CallbackActivityGuard {
@@ -2617,12 +2633,14 @@ impl ThreadSafeContext {
 
         let rearm = RearmGuard { ctx: self, id };
         let value = loop {
-            if self.slot_recompute_in_flight(id) {
-                let _ = self.wait_for_slot_recompute(id);
-                continue;
-            }
-
-            let without_dependencies = self.slot_needs_refresh_without_slot_dependencies(id);
+            let without_dependencies = match self.slot_readiness(id) {
+                SlotReadiness::InFlight => {
+                    let _ = self.wait_for_slot_recompute(id);
+                    continue;
+                }
+                SlotReadiness::StaleWithoutSlotDependencies => true,
+                SlotReadiness::Other => false,
+            };
             let dependencies = if without_dependencies {
                 EdgeVec::new()
             } else {
@@ -2782,15 +2800,14 @@ impl ThreadSafeContext {
     /// Refresh `id` as far as that goes without looking at its dependencies.
     fn begin_refresh(&self, id: SlotId) -> ThreadSafeRefresh {
         loop {
-            let result = if self.slot_recompute_in_flight(id) {
-                self.wait_for_slot_recompute(id)
-            } else if self.slot_needs_refresh_without_slot_dependencies(id) {
-                self.recompute_slot_now(id)
-            } else if self.slot_is_fresh(id) {
+            let result = match self.slot_readiness(id) {
+                SlotReadiness::InFlight => self.wait_for_slot_recompute(id),
+                SlotReadiness::StaleWithoutSlotDependencies => self.recompute_slot_now(id),
                 // As in a read: nothing below a fresh slot can be stale.
-                return ThreadSafeRefresh::Done(false);
-            } else {
-                break;
+                SlotReadiness::Other if self.slot_is_fresh(id) => {
+                    return ThreadSafeRefresh::Done(false);
+                }
+                SlotReadiness::Other => break,
             };
             if let ThreadSafeRecomputeResult::Fresh(changed) = result {
                 return ThreadSafeRefresh::Done(changed);
@@ -3191,13 +3208,15 @@ impl ThreadSafeContext {
         #[cfg(feature = "instrumentation")]
         let _lock_site = push_thread_safe_lock_site(ThreadSafeLockSite::SetCellInvalidation);
         let mut state = self.lock_state();
-        match state.get_node(id) {
-            Some(ThreadSafeNode::Source(_)) => {}
+        let has_dependents = match state.get_node(id) {
+            Some(ThreadSafeNode::Source(cell)) => !cell.dependents.is_empty(),
             _ => panic!("set_cell on non-cell id"),
-        }
+        };
         let batching = state.batch_depth > 0;
         if batching {
             state.batched_cells.push(id);
+        } else if !has_dependents {
+            state.note_invalidation();
         } else {
             self.invalidate_dependents_locked(&mut state, id);
         }
@@ -3644,7 +3663,7 @@ impl ThreadSafeContext {
     fn flush_effects(&self) {
         let budget = {
             let mut state = self.lock_state();
-            if state.flushing_effects {
+            if state.flushing_effects || state.pending_effects.is_empty() {
                 return;
             }
             state.flushing_effects = true;
@@ -3869,17 +3888,16 @@ impl ThreadSafeContext {
     }
 
     fn effect_should_run(&self, id: SlotId) -> bool {
-        let (force_run, dependencies) = {
+        let dependencies = {
             let state = self.read_state();
             let Some(ThreadSafeNode::Effect(effect)) = state.get_node(id) else {
                 return false;
             };
-            (effect.force_run, effect.dependencies.clone())
+            if effect.force_run {
+                return true;
+            }
+            effect.dependencies.clone()
         };
-
-        if force_run {
-            return true;
-        }
 
         dependencies
             .iter()

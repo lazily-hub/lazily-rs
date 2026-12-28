@@ -13,9 +13,11 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::arena::Arena;
-use crate::context::{GraphNode, Read, SlotId, Write};
+use crate::context::{GraphNode, Read, SlotId, SlotIdHashBuilder, Write};
 use crate::merge::MergePolicy;
 use crate::teardown::{dispose_owned, end_effect};
+
+type SlotIdSet = HashSet<SlotId, SlotIdHashBuilder>;
 
 #[cfg(not(feature = "vec_edges"))]
 type EdgeVec = smallvec::SmallVec<[SlotId; 4]>;
@@ -230,16 +232,16 @@ pub(crate) struct AsyncContextInner {
     pub(crate) nodes: Arena<AsyncNode>,
     pub(crate) context_id: AsyncContextId,
     batch_depth: usize,
-    batched_cells: HashSet<SlotId>,
+    batched_cells: SlotIdSet,
     pending_async_effects: Vec<SlotId>,
-    scheduled_async_effects: HashSet<SlotId>,
+    scheduled_async_effects: SlotIdSet,
     /// Free-list of dependency trackers recycled between compute/effect runs
     /// (`#lzrsdeppool`). Every spawn used to mint a fresh
-    /// `Arc<Mutex<HashSet<SlotId>>>`; pooling reuses both the `Arc` allocation
+    /// `Arc<Mutex<SlotIdSet>>`; pooling reuses both the `Arc` allocation
     /// and the set's table capacity, so a steady-state graph stops allocating
     /// on the spawn path entirely. Trackers only re-enter the pool when the
     /// spawn holds the sole reference (see [`Self::recycle_deps`]).
-    deps_pool: Vec<Arc<Mutex<HashSet<SlotId>>>>,
+    deps_pool: Vec<Arc<Mutex<SlotIdSet>>>,
 }
 
 /// Upper bound on pooled dependency trackers. Async spawns are bounded by the
@@ -250,10 +252,10 @@ const DEPS_POOL_CAP: usize = 32;
 impl AsyncContextInner {
     /// Hand out a cleared dependency tracker, reusing a pooled one when
     /// available (`#lzrsdeppool`).
-    fn take_deps(&mut self) -> Arc<Mutex<HashSet<SlotId>>> {
+    fn take_deps(&mut self) -> Arc<Mutex<SlotIdSet>> {
         self.deps_pool
             .pop()
-            .unwrap_or_else(|| Arc::new(Mutex::new(HashSet::new())))
+            .unwrap_or_else(|| Arc::new(Mutex::new(SlotIdSet::default())))
     }
 
     /// Return a tracker to the pool, restoring `set` (the extracted dependency
@@ -265,7 +267,7 @@ impl AsyncContextInner {
     /// spawn. It also avoids locking the tracker while `AsyncContextInner` is
     /// held — `AsyncComputeContext::get_cell` locks deps *then* inner, so the
     /// reverse order would invert the lock hierarchy.
-    fn recycle_deps(&mut self, mut deps: Arc<Mutex<HashSet<SlotId>>>, mut set: HashSet<SlotId>) {
+    fn recycle_deps(&mut self, mut deps: Arc<Mutex<SlotIdSet>>, mut set: SlotIdSet) {
         if self.deps_pool.len() >= DEPS_POOL_CAP {
             return;
         }
@@ -622,7 +624,7 @@ pub struct AsyncComputeContext {
     /// another node has its place (#lzasyncdispose2).
     pub(crate) _node_id: SlotId,
     pub(crate) inner: Arc<Mutex<AsyncContextInner>>,
-    pub(crate) dependencies: Arc<Mutex<HashSet<SlotId>>>,
+    pub(crate) dependencies: Arc<Mutex<SlotIdSet>>,
 }
 
 impl AsyncComputeContext {
@@ -852,9 +854,9 @@ impl AsyncContext {
                 nodes: Arena::default(),
                 context_id,
                 batch_depth: 0,
-                batched_cells: HashSet::new(),
+                batched_cells: SlotIdSet::default(),
                 pending_async_effects: Vec::new(),
-                scheduled_async_effects: HashSet::new(),
+                scheduled_async_effects: SlotIdSet::default(),
                 deps_pool: Vec::new(),
             })),
             #[cfg(feature = "instrumentation")]
@@ -958,6 +960,9 @@ impl AsyncContext {
                             inner.batched_cells.insert(handle.id);
                             return;
                         }
+                        if cell.dependents.is_empty() {
+                            return;
+                        }
                         dependents = cell.dependents.clone();
                     } else {
                         return;
@@ -1031,18 +1036,14 @@ impl AsyncContext {
     }
 
     /// Those of `ids` that were not disposed since they were read.
-    fn live_ids(inner: &AsyncContextInner, ids: &HashSet<SlotId>) -> EdgeVec {
+    fn live_ids(inner: &AsyncContextInner, ids: &SlotIdSet) -> EdgeVec {
         let live = |id: &SlotId| inner.nodes.contains(*id);
         ids.iter().copied().filter(live).collect()
     }
 
-    fn update_dependencies(
-        inner: &mut AsyncContextInner,
-        node_id: SlotId,
-        new_deps: &HashSet<SlotId>,
-    ) {
+    fn update_dependencies(inner: &mut AsyncContextInner, node_id: SlotId, new_deps: &SlotIdSet) {
         let old_deps = match inner.get_node(node_id) {
-            Some(AsyncNode::Computed(s)) => s.dependencies.iter().copied().collect::<HashSet<_>>(),
+            Some(AsyncNode::Computed(s)) => s.dependencies.iter().copied().collect::<SlotIdSet>(),
             _ => return,
         };
         for old_id in old_deps.difference(new_deps) {
@@ -1172,7 +1173,7 @@ impl AsyncContext {
             _context_id: context_id,
             _node_id: SlotId::DETACHED,
             inner: self.inner.clone(),
-            dependencies: Arc::new(Mutex::new(HashSet::new())),
+            dependencies: Arc::new(Mutex::new(SlotIdSet::default())),
         };
         f(&ctx)
     }
@@ -1248,8 +1249,9 @@ impl AsyncContext {
         // closure is deliberately NOT called while `inner` is held: it is user
         // code that reads sources, and those reads re-lock `inner`. Running it
         // under the lock would deadlock the context on its own reader.
-        let (resolved, sync_compute) = {
+        let (resolved, sync_compute, context_id) = {
             let inner = self.inner.lock();
+            let context_id = inner.context_id;
             match inner.get_node(handle.id) {
                 Some(AsyncNode::Computed(slot)) => match &slot.state {
                     AsyncSlotState::Resolved => {
@@ -1261,11 +1263,12 @@ impl AsyncContext {
                                     .clone(),
                             ),
                             None,
+                            context_id,
                         )
                     }
-                    _ => (None, slot.sync_compute.clone()),
+                    _ => (None, slot.sync_compute.clone(), context_id),
                 },
-                _ => (None, None),
+                _ => (None, None, context_id),
             }
         };
         if let Some(value) = resolved {
@@ -1275,10 +1278,10 @@ impl AsyncContext {
 
         // Lock released.
         let cx = AsyncComputeContext {
-            _context_id: self.inner.lock().context_id,
+            _context_id: context_id,
             _node_id: handle.id,
             inner: Arc::clone(&self.inner),
-            dependencies: Arc::new(Mutex::new(HashSet::new())),
+            dependencies: Arc::new(Mutex::new(SlotIdSet::default())),
         };
         let value = sync_compute(&cx);
         let deps = std::mem::take(&mut *cx.dependencies.lock());
@@ -1862,102 +1865,82 @@ impl AsyncContext {
         }
         let ctx_inner = self.inner.clone();
         for effect_id in effect_ids {
-            let should_run = {
-                let inner = self.inner.lock();
-                match inner.get_node(effect_id) {
-                    Some(AsyncNode::Effect(e)) => e.force_run,
-                    _ => false,
-                }
-            };
-            if !should_run {
-                continue;
-            }
-            {
-                let mut inner = self.inner.lock();
-                if let Some(AsyncNode::Effect(e)) = inner.get_node_mut(effect_id) {
-                    e.force_run = false;
-                }
-            }
             let effect_fn = {
-                let inner = self.inner.lock();
-                match inner.get_node(effect_id) {
-                    Some(AsyncNode::Effect(e)) => Some(e.effect_fn.clone()),
-                    _ => None,
+                let mut inner = self.inner.lock();
+                match inner.get_node_mut(effect_id) {
+                    Some(AsyncNode::Effect(e)) if e.force_run => {
+                        e.force_run = false;
+                        // Abort any prior still-running task so the re-run does not race
+                        // it (#lzasyncrerunabort). Pre-fix the spawn below overwrote
+                        // `in_flight` without aborting, so a dependency that changed again
+                        // mid-`.await` left the old task running concurrently — double
+                        // execution plus a leaked (overwritten) cleanup. The cleanup of a
+                        // *completed* prior run still lives in `e.cleanup` and is drained
+                        // inside the spawned task below; aborting only cancels an
+                        // unfinished `.await`, never an already-stored cleanup.
+                        if let Some(prior) = e.in_flight.take() {
+                            prior.abort();
+                        }
+                        Arc::clone(&e.effect_fn)
+                    }
+                    _ => continue,
                 }
             };
-            if let Some(fn_arc) = effect_fn {
-                // Abort any prior still-running task so the re-run does not race
-                // it (#lzasyncrerunabort). Pre-fix the spawn below overwrote
-                // `in_flight` without aborting, so a dependency that changed again
-                // mid-`.await` left the old task running concurrently — double
-                // execution plus a leaked (overwritten) cleanup. The cleanup of a
-                // *completed* prior run still lives in `e.cleanup` and is drained
-                // inside the spawned task below; aborting only cancels an
-                // unfinished `.await`, never an already-stored cleanup.
+            let inner_for_ctx = ctx_inner.clone();
+            let join = tokio::spawn(async move {
                 {
-                    let mut inner = self.inner.lock();
+                    let mut inner = inner_for_ctx.lock();
                     if let Some(AsyncNode::Effect(e)) = inner.get_node_mut(effect_id)
-                        && let Some(prior) = e.in_flight.take()
+                        && let Some(cleanup) = e.cleanup.take()
                     {
-                        prior.abort();
+                        drop(inner);
+                        cleanup();
                     }
                 }
-                let inner_for_ctx = ctx_inner.clone();
-                let join = tokio::spawn(async move {
-                    {
-                        let mut inner = inner_for_ctx.lock();
-                        if let Some(AsyncNode::Effect(e)) = inner.get_node_mut(effect_id)
-                            && let Some(cleanup) = e.cleanup.take()
-                        {
-                            drop(inner);
-                            cleanup();
-                        }
+                let (context_id, deps_arc) = {
+                    let mut inner = inner_for_ctx.lock();
+                    // Disposed since the spawn, before `in_flight` was
+                    // there to abort, or by its own cleanup.
+                    if !inner.nodes.contains(effect_id) {
+                        return;
                     }
-                    let (context_id, deps_arc) = {
-                        let mut inner = inner_for_ctx.lock();
-                        // Disposed since the spawn, before `in_flight` was
-                        // there to abort, or by its own cleanup.
-                        if !inner.nodes.contains(effect_id) {
-                            return;
+                    let deps = inner.take_deps();
+                    (inner.context_id, deps)
+                };
+                let deps_for_extract = deps_arc.clone();
+                let compute_ctx = AsyncComputeContext {
+                    _context_id: context_id,
+                    _node_id: effect_id,
+                    inner: inner_for_ctx.clone(),
+                    dependencies: deps_arc,
+                };
+                let cleanup = effect_fn(compute_ctx).await;
+                // See the slot path: take rather than clone (`#lzrsdeppool`).
+                let deps = std::mem::take(&mut *deps_for_extract.lock());
+                {
+                    let mut inner = inner_for_ctx.lock();
+                    AsyncContext::update_effect_dependencies(&mut inner, effect_id, &deps);
+                    inner.recycle_deps(deps_for_extract, deps);
+                    if let Some(AsyncNode::Effect(e)) = inner.get_node_mut(effect_id) {
+                        let other = std::mem::replace(&mut e.cleanup, cleanup);
+                        drop(inner);
+                        // A run that its abort did not stop left it.
+                        if let Some(other) = other {
+                            other();
                         }
-                        let deps = inner.take_deps();
-                        (inner.context_id, deps)
-                    };
-                    let deps_for_extract = deps_arc.clone();
-                    let compute_ctx = AsyncComputeContext {
-                        _context_id: context_id,
-                        _node_id: effect_id,
-                        inner: inner_for_ctx.clone(),
-                        dependencies: deps_arc,
-                    };
-                    let cleanup = fn_arc(compute_ctx).await;
-                    // See the slot path: take rather than clone (`#lzrsdeppool`).
-                    let deps = std::mem::take(&mut *deps_for_extract.lock());
-                    {
-                        let mut inner = inner_for_ctx.lock();
-                        AsyncContext::update_effect_dependencies(&mut inner, effect_id, &deps);
-                        inner.recycle_deps(deps_for_extract, deps);
-                        if let Some(AsyncNode::Effect(e)) = inner.get_node_mut(effect_id) {
-                            let other = std::mem::replace(&mut e.cleanup, cleanup);
-                            drop(inner);
-                            // A run that its abort did not stop left it.
-                            if let Some(other) = other {
-                                other();
-                            }
-                        } else {
-                            // The effect was disposed while this run was
-                            // in-flight. Run THIS run's own cleanup so its side
-                            // effects are still undone rather than leaked
-                            // (#lzasyncdispose2).
-                            drop(inner);
-                            end_effect(fn_arc, cleanup);
-                        }
+                    } else {
+                        // The effect was disposed while this run was
+                        // in-flight. Run THIS run's own cleanup so its side
+                        // effects are still undone rather than leaked
+                        // (#lzasyncdispose2).
+                        drop(inner);
+                        end_effect(effect_fn, cleanup);
                     }
-                });
-                let mut inner = self.inner.lock();
-                if let Some(AsyncNode::Effect(e)) = inner.get_node_mut(effect_id) {
-                    e.in_flight = Some(join);
                 }
+            });
+            let mut inner = self.inner.lock();
+            if let Some(AsyncNode::Effect(e)) = inner.get_node_mut(effect_id) {
+                e.in_flight = Some(join);
             }
         }
     }
@@ -1965,10 +1948,10 @@ impl AsyncContext {
     fn update_effect_dependencies(
         inner: &mut AsyncContextInner,
         effect_id: SlotId,
-        new_deps: &HashSet<SlotId>,
+        new_deps: &SlotIdSet,
     ) {
         let old_deps = match inner.get_node(effect_id) {
-            Some(AsyncNode::Effect(e)) => e.dependencies.iter().copied().collect::<HashSet<_>>(),
+            Some(AsyncNode::Effect(e)) => e.dependencies.iter().copied().collect::<SlotIdSet>(),
             _ => return,
         };
         for old_id in old_deps.difference(new_deps) {
@@ -2691,7 +2674,7 @@ mod tests {
     async fn leaked_dependency_tracker_is_not_recycled() {
         let ctx = AsyncContext::new();
         let cell = ctx.source(1i32);
-        type LeakedTrackers = Arc<Mutex<Vec<Arc<Mutex<HashSet<SlotId>>>>>>;
+        type LeakedTrackers = Arc<Mutex<Vec<Arc<Mutex<SlotIdSet>>>>>;
         let leaked: LeakedTrackers = Arc::new(Mutex::new(Vec::new()));
         let leaked_for_compute = leaked.clone();
         let slot = ctx.computed_async(move |cctx| {
@@ -2733,7 +2716,7 @@ mod tests {
             _context_id: ctx_id,
             _node_id: a_id,
             inner: ctx.inner.clone(),
-            dependencies: Arc::new(Mutex::new(HashSet::new())),
+            dependencies: Arc::new(Mutex::new(SlotIdSet::default())),
         };
 
         // Allocate B's dependency BEFORE dispose so the recycled id (free_ids
