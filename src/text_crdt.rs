@@ -379,22 +379,38 @@ impl TextCrdt {
     /// compaction with origin-rewrite is the heavier follow-up). Returns the
     /// number of elements collected.
     pub fn gc_with(&mut self, is_stable: impl Fn(OpId) -> bool) -> usize {
+        // Collecting an element can free the one it was typed after, so a deleted
+        // run unravels from its end. Count what still hangs off each element and
+        // follow the origins, rather than rescanning the buffer once per
+        // character of the run.
+        let mut dependents: HashMap<OpId, usize> = HashMap::new();
+        for origin in self.elems.values().filter_map(|e| e.origin) {
+            *dependents.entry(origin).or_default() += 1;
+        }
+        let mut collectable: Vec<OpId> = self
+            .elems
+            .iter()
+            .filter(|(id, e)| e.deleted.is_some_and(&is_stable) && !dependents.contains_key(id))
+            .map(|(id, _)| *id)
+            .collect();
         let mut removed = 0;
-        loop {
-            let referenced: std::collections::HashSet<OpId> =
-                self.elems.values().filter_map(|e| e.origin).collect();
-            let collectable: Vec<OpId> = self
-                .elems
-                .iter()
-                .filter(|(id, e)| e.deleted.is_some_and(&is_stable) && !referenced.contains(id))
-                .map(|(id, _)| *id)
-                .collect();
-            if collectable.is_empty() {
-                break;
-            }
-            for id in collectable {
-                self.elems.remove(&id);
-                removed += 1;
+        while let Some(id) = collectable.pop() {
+            let Some(elem) = self.elems.remove(&id) else {
+                continue;
+            };
+            removed += 1;
+            let Some(origin) = elem.origin else { continue };
+            let Some(left) = dependents.get_mut(&origin) else {
+                continue;
+            };
+            *left -= 1;
+            if *left == 0
+                && self
+                    .elems
+                    .get(&origin)
+                    .is_some_and(|e| e.deleted.is_some_and(&is_stable))
+            {
+                collectable.push(origin);
             }
         }
         removed
@@ -804,5 +820,72 @@ mod tests {
         ab.merge(&ba);
         ba.merge(&ab);
         assert_eq!(ab.text(), ba.text());
+    }
+
+    /// A small deterministic generator (xorshift), so a failure repeats.
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    #[test]
+    fn a_long_deleted_run_is_collected_in_one_go() {
+        const N: usize = 200_000;
+        let mut buffer = TextCrdt::from_str(1, &"a".repeat(N));
+        let mut peer = TextCrdt::new(2);
+        peer.apply_delta(&buffer.delta_since(&TextVersionVector::default()));
+        peer.insert(N / 2, '|');
+        buffer.merge(&peer);
+        assert_eq!(buffer.len(), N + 1);
+        buffer.delete_range(0, N + 1);
+        assert_eq!(buffer.gc_with(|_| true), N + 1);
+        assert_eq!(buffer.tombstone_count(), 0);
+    }
+
+    /// What `gc_with` did before it followed origins: rescan until nothing goes.
+    fn gc_by_rescanning(buffer: &mut TextCrdt, stable: impl Fn(OpId) -> bool) -> usize {
+        let before = buffer.elems.len();
+        loop {
+            let referenced: std::collections::HashSet<OpId> =
+                buffer.elems.values().filter_map(|e| e.origin).collect();
+            let held = buffer.elems.len();
+            buffer
+                .elems
+                .retain(|id, e| !e.deleted.is_some_and(&stable) || referenced.contains(id));
+            if buffer.elems.len() == held {
+                return before - held;
+            }
+        }
+    }
+
+    #[test]
+    fn gc_collects_what_rescanning_collected() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..200 {
+            let mut buffer = TextCrdt::new(1);
+            for _ in 0..rng.below(40) {
+                buffer.peer = 1 + rng.below(3) as u64;
+                buffer.insert(rng.below(buffer.len() + 1), 'x');
+                if rng.below(3) > 0 {
+                    buffer.delete(rng.below(buffer.len()));
+                }
+            }
+            let stable_below = rng.below(80) as u64;
+            let stable = |id: OpId| id.counter < stable_below;
+            let mut expected = buffer.clone();
+            let count = gc_by_rescanning(&mut expected, stable);
+            assert_eq!(buffer.gc_with(stable), count);
+            let ids = |b: &TextCrdt| {
+                let mut ids: Vec<OpId> = b.elems.keys().copied().collect();
+                ids.sort();
+                ids
+            };
+            assert_eq!(ids(&buffer), ids(&expected));
+        }
     }
 }
