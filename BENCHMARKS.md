@@ -857,6 +857,16 @@ O(1) in revision (revision bump). The construction+priming overhead (same for
 both) dilutes the pure write-cost gap; workloads with high write:read ratios
 and large fan-out benefit most.
 
+With effects the engine loses its O(1) write: each write goes through all live
+effects of the context, also when it reaches none of them. One write, 64
+effects, each on its own computed or on the source itself (`revision_effects`):
+
+| Write | Push | Revision |
+|---|---:|---:|
+| changes all 64 computeds | 6.75 µs | 5.12 µs |
+| changes the source all 64 effects read | 2.28 µs | 2.73 µs |
+| changes nothing they read | 5.0 ns | 2.05 µs |
+
 ## Multi-Language
 
 lazily is implemented across three languages with shared semantics:

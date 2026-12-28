@@ -28,8 +28,7 @@ fn both_engines(test: impl Fn(&Context)) {
     test(&Context::with_revision_engine());
 }
 
-/// The source as a computed. The revision engine only reruns effects that read
-/// a computed.
+/// The source as a computed.
 fn mirror(ctx: &Context, s: Source<i32>) -> Computed<i32> {
     ctx.computed(move |cx| cx.get(&s))
 }
@@ -63,21 +62,55 @@ fn seen(log: &Log) -> Vec<i32> {
 
 #[test]
 fn one_effect() {
-    let ctx = Context::new();
-    let s = ctx.source(0);
-    let unread = ctx.source(0);
-    let runs = Rc::new(Cell::new(0));
-    let count = Rc::clone(&runs);
-    ctx.effect(move |cx| {
-        count.set(count.get() + 1);
-        assert!(cx.get(&s) != 1, "effect");
+    both_engines(|ctx| {
+        let s = ctx.source(0);
+        let unread = ctx.source(0);
+        let runs = Rc::new(Cell::new(0));
+        let count = Rc::clone(&runs);
+        ctx.effect(move |cx| {
+            count.set(count.get() + 1);
+            assert!(cx.get(&s) != 1, "effect");
+        });
+        assert_eq!(panic_of(|| ctx.set(&s, 1)), "effect");
+        ctx.set(&unread, 1);
+        assert_eq!(runs.get(), 2);
+        ctx.set(&s, 2);
+        ctx.set(&s, 3);
+        assert_eq!(runs.get(), 4);
     });
-    assert_eq!(panic_of(|| ctx.set(&s, 1)), "effect");
-    ctx.set(&unread, 1);
-    assert_eq!(runs.get(), 2);
-    ctx.set(&s, 2);
-    ctx.set(&s, 3);
-    assert_eq!(runs.get(), 4);
+}
+
+/// A write that has nothing to do with the computed that panicked does not
+/// bring the panic back, and does not run its effect.
+#[test]
+fn an_unrelated_write_after_a_computed_panicked() {
+    fn check(catches: bool) {
+        both_engines(|ctx| {
+            let s = ctx.source(0);
+            let unread = ctx.source(0);
+            let value = checked(ctx, s);
+            let next = ctx.computed(move |cx| cx.get(&value) + 1);
+            let log = log_effect(ctx, move |cx| {
+                if catches {
+                    catch_unwind(AssertUnwindSafe(|| cx.get(&next))).unwrap_or(-1)
+                } else {
+                    cx.get(&next)
+                }
+            });
+            for value in [4, 5] {
+                let _ = panic_of(|| ctx.set(&s, -1));
+                let _ = panic_of(|| ctx.set(&s, -2));
+                let runs = log.borrow().len();
+                ctx.set(&unread, ctx.get(&unread) + 1);
+                ctx.batch(|ctx| ctx.set(&unread, ctx.get(&unread) + 1));
+                assert_eq!(log.borrow().len(), runs);
+                ctx.set(&s, value);
+                assert_eq!(log.borrow().last(), Some(&(value + 1)));
+            }
+        });
+    }
+    check(false);
+    check(true);
 }
 
 #[test]
@@ -98,9 +131,7 @@ fn several_effects() {
         let unrelated = log_effect(ctx, move |cx| cx.get(&unrelated_value));
 
         assert_eq!(panic_of(|| ctx.set(&s, 1)), "effect");
-        // The revision engine reruns every effect for every write, so there the
-        // one that panicked does so again.
-        let _ = panic_of(|| ctx.set(&other, 1));
+        ctx.set(&other, 1);
         assert_eq!(unrelated.borrow().last(), Some(&1));
         // Which of them ran before the one that panicked is not specified.
         assert_eq!(before.borrow().last(), Some(&2));
@@ -261,6 +292,62 @@ fn an_unrelated_write_after_a_computed_that_panics() {
     assert_eq!(panic_of(|| ctx.set(&unread, 1)), "");
     ctx.set(&s, 2);
     assert_eq!(seen(&log), [0, 4]);
+}
+
+/// An effect that reads a written source runs, and catches what it can catch,
+/// although a computed it read first panics now.
+#[test]
+fn an_effect_that_catches_and_reads_the_source_too() {
+    both_engines(|ctx| {
+        let s = ctx.source(0);
+        let value = checked(ctx, s);
+        let log = log_effect(ctx, move |cx| {
+            let value = catch_unwind(AssertUnwindSafe(|| cx.get(&value))).unwrap_or(-10);
+            value + cx.get(&s)
+        });
+        ctx.set(&s, -1);
+        ctx.set(&s, 2);
+        assert_eq!(*log.borrow(), [0, -11, 4]);
+    });
+}
+
+/// Who caught the panic of a computed learns that it has a value again, also
+/// when that is the value from before the panic.
+#[test]
+fn the_value_from_before_the_panic() {
+    for direct in [true, false] {
+        let ctx = Context::with_revision_engine();
+        let s = ctx.source(1);
+        let value = checked(&ctx, s);
+        let next = ctx.computed(move |cx| cx.get(&value));
+        let from = if direct { value } else { next };
+        let read =
+            move |cx: &Compute| catch_unwind(AssertUnwindSafe(|| cx.get(&from))).unwrap_or(-1);
+        ctx.get(&from);
+        ctx.set(&s, -1);
+        let caught = ctx.computed(read);
+        let log = log_effect(&ctx, read);
+        assert_eq!(ctx.get(&caught), -1);
+        ctx.set(&s, 1);
+        assert_eq!(ctx.get(&caught), 1);
+        assert_eq!(*log.borrow(), [-1, 1]);
+    }
+}
+
+/// Once the effect has run again, only a changed value runs it.
+#[test]
+fn an_equal_value_after_the_panic_is_over() {
+    both_engines(|ctx| {
+        let s = ctx.source(0);
+        let value = checked(ctx, s);
+        let half = ctx.computed(move |cx| cx.get(&value) / 2);
+        let log = log_effect(ctx, move |cx| cx.get(&half));
+        assert_eq!(panic_of(|| ctx.set(&s, -1)), "computed");
+        ctx.set(&s, 2);
+        ctx.set(&s, 3);
+        ctx.set(&s, 4);
+        assert_eq!(*log.borrow(), [0, 1, 2]);
+    });
 }
 
 /// The second dependency was not looked at, because the first one panicked.

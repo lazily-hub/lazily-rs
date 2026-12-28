@@ -99,5 +99,50 @@ fn bench_write_then_read(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_write_cost, bench_write_then_read);
+/// One write with N effects, each on its own computed. `changed`: all computeds
+/// read the written source. `unrelated`: none does. `source`: the effects read
+/// the written source themselves.
+fn bench_effects(c: &mut Criterion) {
+    let mut group = c.benchmark_group("revision_effects");
+    for (engine, new) in [
+        ("push", Context::new as fn() -> Context),
+        ("revision", Context::with_revision_engine),
+    ] {
+        for effects in [4usize, 64] {
+            for case in ["changed", "unrelated", "source"] {
+                let ctx = new();
+                let source = ctx.source(0);
+                let other = ctx.source(0);
+                for _ in 0..effects {
+                    let value = ctx.computed(move |cx| cx.get(&source) + 1);
+                    if case == "source" {
+                        ctx.effect(move |cx| {
+                            black_box(cx.get(&source));
+                        });
+                    } else {
+                        ctx.effect(move |cx| {
+                            black_box(cx.get(&value));
+                        });
+                    }
+                }
+                let written = if case == "unrelated" { other } else { source };
+                let mut next = 0;
+                group.bench_function(BenchmarkId::new(format!("{case}/{engine}"), effects), |b| {
+                    b.iter(|| {
+                        next += 1;
+                        ctx.set(&written, next);
+                    });
+                });
+            }
+        }
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_write_cost,
+    bench_write_then_read,
+    bench_effects
+);
 criterion_main!(benches);

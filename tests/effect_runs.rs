@@ -1,11 +1,11 @@
-//! An effect runs once for a write that changes something it reads, and in the
-//! default engine not at all for any other write.
+//! An effect runs once for a write that changes something it reads, and not at
+//! all for any other write.
 
 use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
 
-use lazily::{Compute, Computed, Context, Effect, Source};
+use lazily::{Compute, Computed, Context, Effect, QueueCell, Source};
 
 type Log = Rc<RefCell<Vec<i32>>>;
 
@@ -27,6 +27,149 @@ fn log_effect(ctx: &Context, read: impl Fn(&Compute) -> i32 + 'static) -> Log {
 
 fn times(ctx: &Context, s: Source<i32>, factor: i32) -> Computed<i32> {
     ctx.computed(move |cx| cx.get(&s) * factor)
+}
+
+#[test]
+fn a_source() {
+    both_engines(|ctx| {
+        let (s, other) = (ctx.source(1), ctx.source(1));
+        let log = log_effect(ctx, move |cx| cx.get(&s));
+        ctx.set(&s, 2);
+        ctx.set(&other, 2);
+        ctx.set(&s, 3);
+        ctx.batch(|ctx| ctx.set(&other, 3));
+        ctx.batch(|ctx| ctx.set(&s, 4));
+        ctx.batch(|_| ());
+        assert_eq!(*log.borrow(), [1, 2, 3, 4]);
+    });
+}
+
+#[test]
+fn a_computed_and_an_unrelated_write() {
+    both_engines(|ctx| {
+        let (s, other) = (ctx.source(1), ctx.source(1));
+        let double = times(ctx, s, 2);
+        // It has no guard: a recompute counts as a change.
+        let unguarded = ctx.slot(move |cx| cx.get(&double));
+        let guarded = log_effect(ctx, move |cx| cx.get(&double));
+        let unguarded = log_effect(ctx, move |cx| cx.get(&unguarded));
+        for value in 2..5 {
+            ctx.set(&other, value);
+        }
+        ctx.batch(|ctx| ctx.set(&other, 5));
+        assert_eq!(*guarded.borrow(), [2]);
+        assert_eq!(*unguarded.borrow(), [2]);
+        ctx.set(&s, 2);
+        assert_eq!(*guarded.borrow(), [2, 4]);
+        assert_eq!(*unguarded.borrow(), [2, 4]);
+    });
+}
+
+/// The effect that runs first brings the computed up to date. The others still
+/// learn that it changed.
+#[test]
+fn several_effects_on_one_computed() {
+    both_engines(|ctx| {
+        let s = ctx.source(1);
+        let double = times(ctx, s, 2);
+        let logs = [(); 3].map(|()| log_effect(ctx, move |cx| cx.get(&double)));
+        ctx.set(&s, 2);
+        for log in &logs {
+            assert_eq!(*log.borrow(), [2, 4]);
+        }
+    });
+}
+
+/// What an effect reads after its own write is new already. What it read before
+/// that write is not.
+#[test]
+fn an_effect_that_writes_between_its_reads() {
+    fn check(read_before: bool, want: &[i32]) {
+        both_engines(|ctx| {
+            let (s, written, other) = (ctx.source(1), ctx.source(0), ctx.source(0));
+            let first = times(ctx, s, 1);
+            let copy = times(ctx, written, 1);
+            let log = log_effect(ctx, move |cx| {
+                let value = cx.get(&first);
+                if read_before {
+                    cx.get(&copy);
+                }
+                cx.set(&written, value);
+                cx.get(&copy) + cx.get(&written)
+            });
+            ctx.set(&other, 1);
+            ctx.set(&s, 2);
+            ctx.set(&other, 2);
+            assert_eq!(*log.borrow(), want);
+            ctx.set(&written, 5);
+            assert_eq!(log.borrow()[want.len()], 4);
+        });
+    }
+    check(false, &[2, 4]);
+    check(true, &[2, 2, 4, 4]);
+}
+
+/// A computed that panicked is computed again on the next read, whatever it had
+/// read until then.
+#[test]
+fn a_computed_that_panicked_is_retried() {
+    both_engines(|ctx| {
+        let (a, b) = (ctx.source(0), ctx.source(0));
+        let broken = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&broken);
+        let sum = ctx.computed(move |cx| {
+            let a = cx.get(&a);
+            if flag.get() {
+                resume_unwind(Box::new("broken"));
+            }
+            a + cx.get(&b)
+        });
+        assert_eq!(ctx.get(&sum), 0);
+        broken.set(true);
+        ctx.set(&b, 5);
+        assert!(catch_unwind(AssertUnwindSafe(|| ctx.get(&sum))).is_err());
+        broken.set(false);
+        assert_eq!(ctx.get(&sum), 5);
+    });
+}
+
+/// The readers of a queue are cleared, not written.
+#[test]
+fn a_queue_in_a_batch() {
+    both_engines(|ctx| {
+        let queue = QueueCell::<i32>::new(ctx);
+        let len = queue.reader_handles().len;
+        let log = log_effect(ctx, move |cx| cx.get(&len) as i32);
+        ctx.batch(|ctx| {
+            queue.try_push(ctx, 1).expect("room");
+            queue.try_push(ctx, 2).expect("room");
+        });
+        assert_eq!(*log.borrow(), [0, 2]);
+    });
+}
+
+/// A disposed effect leaves nothing behind that a write could run.
+#[test]
+fn a_disposed_effect() {
+    both_engines(|ctx| {
+        let s = ctx.source(0);
+        let logs = Rc::new(RefCell::new(Vec::new()));
+        let effects: Vec<Effect> = (0..4)
+            .map(|name| {
+                let logs = Rc::clone(&logs);
+                ctx.effect(move |cx| {
+                    cx.get(&s);
+                    logs.borrow_mut().push(name);
+                })
+            })
+            .collect();
+        for gone in [1, 0, 3] {
+            ctx.dispose_effect(&effects[gone]);
+        }
+        logs.borrow_mut().clear();
+        ctx.set(&s, 1);
+        assert_eq!(*logs.borrow(), [2]);
+    });
 }
 
 #[test]
@@ -210,8 +353,7 @@ fn random_graphs() {
             state.set(x);
             (x >> 32) as usize % bound
         };
-        let revision = seed % 2 == 1;
-        let ctx = if revision {
+        let ctx = if seed % 2 == 1 {
             Context::with_revision_engine()
         } else {
             Context::new()
@@ -237,14 +379,10 @@ fn random_graphs() {
             }));
         }
 
-        // The revision engine reruns no effect for a source it reads itself.
-        let lowest = if revision { SOURCES } else { 0 };
         type Seen = Rc<RefCell<Vec<Vec<i32>>>>;
         let watchers: Vec<(Vec<usize>, Seen)> = (0..1 + random(3))
             .map(|_| {
-                let watched: Vec<usize> = (0..1 + random(4))
-                    .map(|_| lowest + random(reads.len() - lowest))
-                    .collect();
+                let watched: Vec<usize> = (0..1 + random(4)).map(|_| random(reads.len())).collect();
                 let seen = Seen::default();
                 let (from, runs) = (watched.clone(), Rc::clone(&seen));
                 let (sources, nodes) = (sources.clone(), nodes.clone());
@@ -282,12 +420,6 @@ fn random_graphs() {
                 if want != before {
                     assert_eq!(*seen, [want], "{at}");
                     ran += 1;
-                } else if revision {
-                    // It reruns effects for every write, but only once.
-                    assert!(seen.len() <= 1, "{at}: {seen:?}");
-                    if seen.is_empty() {
-                        seen.push(before);
-                    }
                 } else {
                     assert!(seen.is_empty(), "{at}: {seen:?}");
                     seen.push(before);
