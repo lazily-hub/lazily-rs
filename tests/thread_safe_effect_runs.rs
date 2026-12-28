@@ -286,7 +286,7 @@ fn a_computed_that_panics_keeps_its_reader() {
     assert_eq!(ctx.dependent_count(&checked), 1);
     ctx.set(&s, 5);
     ctx.set(&s, 6);
-    assert_eq!(log.lock().unwrap().last(), Some(&6));
+    assert_eq!(*log.lock().unwrap(), [-1, 5, 6]);
 }
 
 /// An effect may dispose itself, and its id may go to a computed. That one is

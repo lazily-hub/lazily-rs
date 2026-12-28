@@ -258,6 +258,45 @@ fn a_panic_caught_inside_an_effect() {
     assert_eq!((last(&log), last(&arc)), (Some(6), Some(6)));
 }
 
+/// A reader that caught the panic of a computed hears when that one has a value
+/// again, also when it is its first or the one from before the panic.
+#[test]
+fn a_computed_that_recovers() {
+    for (first, through_a_computed) in [(-1, false), (3, false), (-1, true), (3, true)] {
+        let ctx = ThreadSafeContext::new();
+        let s = ctx.source(first);
+        let trigger = ctx.source(0);
+        let checked = checked(&ctx, s);
+        let value = ctx.computed(move |ctx| ctx.get(&checked).min(4));
+        let read = move |ctx: &ThreadSafeContext| {
+            ctx.get(&trigger);
+            let mut read = -1;
+            panic_of(|| read = ctx.get(&value));
+            read
+        };
+        let log = if through_a_computed {
+            let caught = ctx.computed(read);
+            log_effect(&ctx, move |ctx| ctx.get(&caught))
+        } else {
+            log_effect(&ctx, read)
+        };
+        // An effect on a computed checks what that one reads before it runs.
+        let _ = panic_of(|| {
+            ctx.batch(|ctx| {
+                ctx.set(&trigger, 1);
+                ctx.set(&s, -2);
+            })
+        });
+        let runs = log.lock().unwrap().len();
+        ctx.set(&s, 3);
+        assert_eq!(last(&log), Some(3), "{first}, {through_a_computed}");
+        ctx.set(&s, 4);
+        // No change, and no longer a recovery either.
+        ctx.set(&s, 5);
+        assert_eq!(log.lock().unwrap()[runs..], [3, 4]);
+    }
+}
+
 /// A computed that was cleared has no value while it panics.
 #[test]
 fn a_cleared_computed_that_panics() {

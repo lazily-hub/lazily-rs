@@ -612,6 +612,9 @@ struct ThreadSafeComputedNode {
     fast_path: Arc<ThreadSafeSlotFastPath>,
     dirty: bool,
     force_recompute: bool,
+    /// Whether a panic ended the last recompute. A reader may have caught it, so
+    /// the next value is a change for it, whatever the value was before.
+    failed: bool,
     revision: u64,
 }
 
@@ -2569,6 +2572,7 @@ impl ThreadSafeContext {
             fast_path: Arc::clone(&fast_path),
             dirty: false,
             force_recompute: false,
+            failed: false,
             revision: 0,
         };
         let mut slot_fast_paths = self.inner.slot_fast_paths.write();
@@ -2795,6 +2799,7 @@ impl ThreadSafeContext {
             }
             slot.dirty = false;
             slot.force_recompute = true;
+            slot.failed = true;
             ids.extend(slot.dependencies.iter());
         }
     }
@@ -3003,8 +3008,10 @@ impl ThreadSafeContext {
                 {
                     (publish_fast_path, true, false, false)
                 } else {
-                    let had_value = slot.value.is_some();
+                    let failed = std::mem::take(&mut slot.failed);
+                    let changed = failed || slot.value.is_some();
                     let unchanged = match (&slot.value, &slot.equals) {
+                        _ if failed => false,
                         (Some(old), Some(equals)) => equals(old.as_ref(), result.as_ref()),
                         _ => false,
                     };
@@ -3015,7 +3022,7 @@ impl ThreadSafeContext {
                     } else {
                         slot.value = Some(Arc::clone(&result));
                         publish_fast_path.store_value(Some(result));
-                        (publish_fast_path, false, had_value, had_value)
+                        (publish_fast_path, false, changed, changed)
                     }
                 }
             };
